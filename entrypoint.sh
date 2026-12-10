@@ -14,20 +14,41 @@ if [ "$(id -u node)" -ne "$PUID" ]; then
     usermod -o -u "$PUID" node
 fi
 
-# Garante que as pastas de configuração e dados pertencem ao usuário node
+# Garante que as pastas de configuração, estado, cache e dados pertencem ao usuário node
 # Isso resolve o erro EACCES que você está recebendo
+mkdir -p /home/node/.local/share/opencode \
+    /home/node/.local/state/opencode \
+    /home/node/.config/opencode \
+    /home/node/.cache/opencode \
+    /home/node/project
 chown -R node:node /home/node/.local/share/opencode
+chown -R node:node /home/node/.local/state/opencode
 chown -R node:node /home/node/.config/opencode
+chown -R node:node /home/node/.cache/opencode
 chown -R node:node /home/node/project
 
+check_opencode_ready() {
+    local internal_port="${OPENCODE_SERVER_PORT:-4097}"
+    local server_password="${OPENCODE_PASSWORD:-$OPENCODE_SERVER_PASSWORD}"
+    local info_url="http://127.0.0.1:${internal_port}/api/info"
+
+    if [ -n "$server_password" ]; then
+        local auth_b64
+        auth_b64="$(printf 'opencode:%s' "$server_password" | base64 | tr -d '\n')"
+        curl -sf -H @- "$info_url" <<< "Authorization: Basic ${auth_b64}" > /dev/null
+    else
+        curl -sf "$info_url" > /dev/null
+    fi
+}
+
 # Check if we are running the default server command
-if [[ "$1" == "opencode" && "$2" == "serve" ]]; then
+if [[ ("$1" == "opencode" || "$1" == "opencode2") && "$2" == "serve" ]]; then
     echo "Initializing OpenCode Super Mode (Server + Proxy)"
     
     # Start the OpenCode server in the background
     # We ensure it listens on 4097 (Internal)
     # The CMD in Dockerfile already sets --port 4097, so "$@" carries that.
-    echo "Starting OpenCode Server on internal port 4097..."
+    echo "Starting OpenCode Server on internal port ${OPENCODE_SERVER_PORT:-4097}..."
     gosu node "$@" &
     SERVER_PID=$!
     
@@ -35,7 +56,7 @@ if [[ "$1" == "opencode" && "$2" == "serve" ]]; then
     echo "Waiting for OpenCode Server to become available..."
     MAX_RETRIES=30
     COUNT=0
-    while ! curl -s http://127.0.0.1:4097/global/health > /dev/null; do
+    while ! check_opencode_ready; do
         if [ $COUNT -ge $MAX_RETRIES ]; then
             echo "Timeout waiting for OpenCode Server."
             kill $SERVER_PID
