@@ -4,6 +4,18 @@ import bodyParser from 'body-parser';
 import cors from 'cors';
 import axios from 'axios';
 import { createOpencodeClient } from '@opencode-ai/sdk';
+import {
+    UpstreamError,
+    createFailureState,
+    detectUpstreamFailure,
+    failUpstream,
+    KEEPALIVE_MS,
+    openEventStream,
+    promptWithWatch,
+    readEvents,
+    sendPrompt,
+    sendUpstreamError
+} from './upstream.js';
 
 const app = express();
 const TARGET_PORT = 4097;
@@ -359,7 +371,15 @@ app.post('/v1/chat/completions', async (req, res) => {
          if (!sessionId) {
              throw new Error('Failed to create session');
          }
-         
+
+         const promptBody = {
+             model: { providerID: providerId, modelID: modelId },
+             prompt: fullPromptText.trim(),
+             system: systemPrompt.trim(),
+             parts: allParts
+         };
+         const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+
          if (stream) {
              res.setHeader('Content-Type', 'text/event-stream');
              res.setHeader('Cache-Control', 'no-cache');
@@ -370,39 +390,35 @@ app.post('/v1/chat/completions', async (req, res) => {
              let reasoningTokens = 0;
              let insideReasoning = false;
              let hasStartedStreaming = false;
+             const failureState = createFailureState();
+             let keepaliveInterval;
+             let events;
+             res.on('close', () => events?.close());
 
              try {
-                 // 3. Send prompt (don't await - fire and forget)
-                 client.session.prompt({
-                     path: { id: sessionId },
-                     body: { 
-                         model: {
-                             providerID: providerId,
-                             modelID: modelId
-                         },
-                         prompt: fullPromptText.trim(),
-                         system: systemPrompt.trim(),
-                         parts: allParts
-                     }
-                 }).catch(err => console.warn('Prompt error:', err.message));
+                 // 3. Subscribe to real-time events (SSE) and wait for the connection
+                 events = await openEventStream(client);
 
-                 // 4. Subscribe to real-time events (SSE)
-                 const eventStreamResult = await client.event.subscribe();
-                 const eventStream = eventStreamResult.stream;
+                 // 4. Send prompt (not awaited: a failure surfaces through readEvents)
+                 const prompt = sendPrompt(firePrompt);
 
                  // Keepalive interval
-                 const keepaliveInterval = setInterval(() => {
+                 keepaliveInterval = setInterval(() => {
                      if (!res.destroyed) {
                          res.write(': keepalive\n\n');
                      }
-                 }, 15000);
+                 }, KEEPALIVE_MS);
 
                  // Process events
-                 for await (const event of eventStream) {
+                 for await (const event of readEvents(events.iterator, prompt)) {
                      if (res.destroyed) break;
 
                      const eventData = event;
-                     
+
+                     // Provider failure (rate limit etc.): fail with a real status instead of hanging
+                     const failure = detectUpstreamFailure(eventData, sessionId, failureState);
+                     if (failure) failUpstream(client, sessionId, failure);
+
                      // Filter for our session
                      if (eventData.type === 'message.part.updated') {
                          const { part, delta } = eventData.properties;
@@ -537,8 +553,11 @@ app.post('/v1/chat/completions', async (req, res) => {
                  clearInterval(keepaliveInterval);
              } catch (streamError) {
                  clearInterval(keepaliveInterval);
-                 console.error('Streaming error:', streamError);
-                 if (!res.destroyed && !res.headersSent) {
+                 if (streamError instanceof UpstreamError) {
+                     console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
+                     sendUpstreamError(res, streamError);
+                 } else if (!res.destroyed && !res.headersSent) {
+                     console.error('Streaming error:', streamError);
                      res.status(500).json({ 
                          error: { 
                              message: 'Streaming error',
@@ -546,26 +565,18 @@ app.post('/v1/chat/completions', async (req, res) => {
                          } 
                      });
                  } else if (!res.destroyed) {
+                     console.error('Streaming error:', streamError);
                      res.write(`data: ${JSON.stringify({
                          error: { message: streamError.message }
                      })}\n\n`);
                      res.end();
                  }
+             } finally {
+                 events?.close();
              }
          } else {
-             // 3. Non-streaming: await complete response
-             const responseRes = await client.session.prompt({
-                 path: { id: sessionId },
-                 body: { 
-                     model: {
-                         providerID: providerId,
-                         modelID: modelId
-                     },
-                     prompt: fullPromptText.trim(),
-                     system: systemPrompt.trim(),
-                     parts: allParts
-                 }
-             });
+             // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
+             const responseRes = await promptWithWatch(client, sessionId, firePrompt);
 
              // Format content
              let content = '';
@@ -631,6 +642,10 @@ app.post('/v1/chat/completions', async (req, res) => {
          }
 
     } catch (error) {
+        if (error instanceof UpstreamError) {
+            console.warn(`Upstream ${error.status}: ${error.message}`);
+            return sendUpstreamError(res, error);
+        }
         console.error('Proxy Processing Error:', error);
         const errorMessage = error.response?.data?.error?.message || error.message || 'Unknown error';
         res.status(500).json({ 
@@ -727,6 +742,14 @@ app.post('/v1/responses', async (req, res) => {
         const responseId = `resp_${crypto.randomUUID()}`;
         const outputMessageId = `msg_${crypto.randomUUID()}`;
 
+        const promptBody = {
+            model: { providerID: providerId, modelID: modelId },
+            prompt: fullPromptText,
+            system: systemPrompt,
+            parts: allParts
+        };
+        const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
             res.setHeader('Cache-Control', 'no-cache');
@@ -735,64 +758,68 @@ app.post('/v1/responses', async (req, res) => {
             let completionText = '';
             let reasoningText = '';
             let insideReasoning = false;
+            let startedEmitted = false;
+            const failureState = createFailureState();
+            let keepaliveInterval;
 
-            sendResponseSseEvent(res, {
-                type: 'response.created',
-                response: {
-                    id: responseId,
-                    object: 'response',
-                    created_at: createdAt,
-                    status: 'in_progress',
-                    model: `${providerId}/${modelId}`
-                }
-            });
+            // The opening events are held back until the first real event, so a provider
+            // error that arrives first can still be returned as a real HTTP status.
+            const emitStarted = () => {
+                if (startedEmitted) return;
+                startedEmitted = true;
+                sendResponseSseEvent(res, {
+                    type: 'response.created',
+                    response: {
+                        id: responseId,
+                        object: 'response',
+                        created_at: createdAt,
+                        status: 'in_progress',
+                        model: `${providerId}/${modelId}`
+                    }
+                });
 
-            sendResponseSseEvent(res, {
-                type: 'response.output_item.added',
-                response_id: responseId,
-                output_index: 0,
-                item: {
-                    id: outputMessageId,
-                    type: 'message',
-                    role: 'assistant',
-                    status: 'in_progress',
-                    content: [{ type: 'output_text', text: '' }]
-                }
-            });
+                sendResponseSseEvent(res, {
+                    type: 'response.output_item.added',
+                    response_id: responseId,
+                    output_index: 0,
+                    item: {
+                        id: outputMessageId,
+                        type: 'message',
+                        role: 'assistant',
+                        status: 'in_progress',
+                        content: [{ type: 'output_text', text: '' }]
+                    }
+                });
+            };
+
+            let events;
+            res.on('close', () => events?.close());
 
             try {
-                client.session.prompt({
-                    path: { id: sessionId },
-                    body: {
-                        model: {
-                            providerID: providerId,
-                            modelID: modelId
-                        },
-                        prompt: fullPromptText,
-                        system: systemPrompt,
-                        parts: allParts
-                    }
-                }).catch((err) => console.warn('Prompt error:', err.message));
+                events = await openEventStream(client);
+                const prompt = sendPrompt(firePrompt);
 
-                const eventStreamResult = await client.event.subscribe();
-                const eventStream = eventStreamResult.stream;
-
-                const keepaliveInterval = setInterval(() => {
+                keepaliveInterval = setInterval(() => {
                     if (!res.destroyed) {
+                        emitStarted();
                         res.write(': keepalive\n\n');
                     }
-                }, 15000);
+                }, KEEPALIVE_MS);
 
-                for await (const event of eventStream) {
+                for await (const event of readEvents(events.iterator, prompt)) {
                     if (res.destroyed) {
                         break;
                     }
+
+                    const failure = detectUpstreamFailure(event, sessionId, failureState);
+                    if (failure) failUpstream(client, sessionId, failure);
 
                     if (event.type === 'message.part.updated') {
                         const { part, delta } = event.properties;
                         if (part.sessionID !== sessionId || !delta) {
                             continue;
                         }
+                        emitStarted();
 
                         if (part.type === 'reasoning') {
                             if (!insideReasoning) {
@@ -842,6 +869,7 @@ app.post('/v1/responses', async (req, res) => {
                     if (event.type === 'message.updated') {
                         const messageInfo = event.properties?.info;
                         if (messageInfo?.sessionID === sessionId && messageInfo?.finish === 'stop') {
+                            emitStarted();
                             if (insideReasoning) {
                                 sendResponseSseEvent(res, {
                                     type: 'response.output_text.delta',
@@ -908,33 +936,36 @@ app.post('/v1/responses', async (req, res) => {
                 clearInterval(keepaliveInterval);
             } catch (streamError) {
                 clearInterval(keepaliveInterval);
-                console.error('Responses streaming error:', streamError);
-                if (!res.destroyed) {
-                    sendResponseSseEvent(res, {
-                        type: 'error',
-                        error: {
-                            message: streamError.message
-                        }
+                if (streamError instanceof UpstreamError) {
+                    console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
+                    sendUpstreamError(res, streamError, {
+                        sse: (err) => ({ type: 'error', error: err.toBody().error })
                     });
-                    res.end();
+                } else {
+                    console.error('Responses streaming error:', streamError);
+                    if (!res.destroyed && !res.headersSent) {
+                        res.status(500).json({
+                            error: { message: 'Streaming error', details: streamError.message }
+                        });
+                    } else if (!res.destroyed) {
+                        emitStarted();
+                        sendResponseSseEvent(res, {
+                            type: 'error',
+                            error: {
+                                message: streamError.message
+                            }
+                        });
+                        res.end();
+                    }
                 }
+            } finally {
+                events?.close();
             }
 
             return;
         }
 
-        const responseRes = await client.session.prompt({
-            path: { id: sessionId },
-            body: {
-                model: {
-                    providerID: providerId,
-                    modelID: modelId
-                },
-                prompt: fullPromptText,
-                system: systemPrompt,
-                parts: allParts
-            }
-        });
+        const responseRes = await promptWithWatch(client, sessionId, firePrompt);
 
         const parts = responseRes.data?.parts || [];
         const content = parts
@@ -977,6 +1008,12 @@ app.post('/v1/responses', async (req, res) => {
         }
         return res.json(result);
     } catch (error) {
+        if (error instanceof UpstreamError) {
+            console.warn(`Upstream ${error.status}: ${error.message}`);
+            return sendUpstreamError(res, error, {
+                sse: (err) => ({ type: 'error', error: err.toBody().error })
+            });
+        }
         console.error('Responses API Proxy Error:', error);
         const errorMessage = error.response?.data?.error?.message || error.message || 'Unknown error';
         return res.status(500).json({

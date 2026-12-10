@@ -106,6 +106,12 @@ Function/tool calling is implemented in a separate feature branch.
 
 ---
 
+## ⏱️ Rate Limits
+
+When a provider rate-limits a request, the proxy answers with a real `429` (plus a `Retry-After` header when the provider or OpenCode gives a retry time) instead of hanging while OpenCode retries in the background. Other repeated upstream failures end in a `502` after `UPSTREAM_MAX_RETRIES` retries (default `3`).
+
+Streaming requests can get a real error status only until the stream starts: at the first model output, or at the first keepalive 15 seconds after the prompt is sent. After that the response is already a `200`, so the error is sent as a final SSE event, without a `Retry-After` header.
+
 ## 🧪 Automated Tests
 
 We ensure proxy stability through two test layers located in the `tests/` folder:
