@@ -9,6 +9,14 @@ const MAX_RETRY_WAIT_SECONDS = 60;
 
 // Non-rate-limit retries (5xx, network blips) get this many OpenCode retries before we give up.
 const MAX_OTHER_RETRIES = Number(process.env.UPSTREAM_MAX_RETRIES ?? 3);
+// Longest wait for OpenCode to acknowledge the event stream, and to accept an abort.
+const SUBSCRIBE_TIMEOUT_MS = 10_000;
+const ABORT_TIMEOUT_MS = 5_000;
+
+// Streaming responses start sending keepalives after this long. From then on the
+// HTTP status is already out, so a later failure can only be sent as an SSE event.
+export const KEEPALIVE_MS = 15_000;
+
 export class UpstreamError extends Error {
     constructor({ status, message, retryAfter, kind }) {
         super(message);
@@ -37,8 +45,14 @@ export function createFailureState() {
 
 function retryAfterFromHeaders(headers) {
     const raw = headers && (headers['retry-after'] ?? headers['Retry-After']);
-    const seconds = Number(raw);
-    return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
+    if (raw === undefined || raw === null) return undefined;
+    const value = String(raw).trim();
+    // RFC 9110: either a number of seconds or an HTTP date.
+    if (/^\d+$/.test(value)) return Number(value);
+    if (!/^[A-Za-z]{3}/.test(value)) return undefined;
+    // The obsolete asctime form carries no zone, but is always GMT.
+    const date = Date.parse(value.endsWith('GMT') ? value : `${value} GMT`);
+    return Number.isNaN(date) ? undefined : Math.max(0, Math.ceil((date - Date.now()) / 1000));
 }
 
 function fromApiError(error) {
@@ -87,13 +101,16 @@ export function detectUpstreamFailure(event, sessionId, state) {
     return null;
 }
 
-/** Stops OpenCode's own retry loop, then throws an UpstreamError for the client. */
-export async function failUpstream(client, sessionId, failure) {
-    try {
-        await client.session.abort({ path: { id: sessionId } });
-    } catch (err) {
-        console.warn('Failed to abort session:', err.message);
-    }
+/**
+ * Throws an UpstreamError for the client, and stops OpenCode's own retry loop in the
+ * background so a slow abort cannot delay the response.
+ */
+export function failUpstream(client, sessionId, failure) {
+    const warn = (reason) => console.warn('Failed to abort session:', reason);
+    client.session
+        .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
+        .then((result) => { if (result?.error) warn(JSON.stringify(result.error)); })
+        .catch((err) => warn(err.message));
     throw new UpstreamError(failure);
 }
 
@@ -101,7 +118,7 @@ export async function failUpstream(client, sessionId, failure) {
 export function sendUpstreamError(res, error, { sse } = {}) {
     if (res.destroyed) return;
     if (!res.headersSent) {
-        if (error.retryAfter) res.setHeader('Retry-After', String(error.retryAfter));
+        if (error.retryAfter !== undefined) res.setHeader('Retry-After', String(error.retryAfter));
         // The streaming endpoints set text/event-stream up front; this is a plain JSON error.
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.removeHeader('Cache-Control');
@@ -114,6 +131,62 @@ export function sendUpstreamError(res, error, { sse } = {}) {
 }
 
 /**
+ * Subscribes to OpenCode events and resolves once the server has answered with its
+ * first event (`server.connected`), so nothing published afterwards is missed.
+ * `close()` drops the connection and releases any pending read.
+ */
+export async function openEventStream(client) {
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    let timer;
+
+    try {
+        // The SDK connects lazily: nothing is sent until the first read.
+        const { stream } = await client.event.subscribe({ signal: controller.signal });
+        const iterator = stream[Symbol.asyncIterator]();
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(resolve, SUBSCRIBE_TIMEOUT_MS, { done: true });
+        });
+        const first = await Promise.race([iterator.next(), timeout]);
+        if (first.done) {
+            throw new UpstreamError({ status: 502, kind: 'upstream', message: 'OpenCode event stream is unavailable' });
+        }
+        return { iterator, close };
+    } catch (err) {
+        close();
+        throw err;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * Sends the prompt. The SDK resolves HTTP errors instead of throwing, so both those
+ * and an error on the returned message are turned into an UpstreamError.
+ */
+export function sendPrompt(fire) {
+    return fire().then((result) => {
+        const error = result?.error;
+        const failure = fromApiError(error
+            ? { name: error.name, data: { statusCode: result.response?.status, ...error.data } }
+            : result?.data?.info?.error);
+        if (failure) throw new UpstreamError(failure);
+        return result;
+    });
+}
+
+/** Yields events until the stream ends, throwing as soon as the prompt fails. */
+export async function* readEvents(iterator, prompt) {
+    // Settles only on failure: a successful prompt leaves the events to finish the response.
+    const failed = prompt.then(() => new Promise(() => {}));
+    for (;;) {
+        const { value, done } = await Promise.race([iterator.next(), failed]);
+        if (done) return;
+        yield value;
+    }
+}
+
+/**
  * Non-streaming prompt that does not hang: runs the prompt while watching OpenCode
  * events, and fails as soon as a provider failure shows up.
  *
@@ -121,32 +194,20 @@ export function sendUpstreamError(res, error, { sse } = {}) {
  */
 export async function promptWithWatch(client, sessionId, fire) {
     const state = createFailureState();
-    const sub = await client.event.subscribe();
-    const iterator = sub.stream[Symbol.asyncIterator]();
+    const events = await openEventStream(client);
 
-    const nextFailure = async () => {
+    const watch = async () => {
         for (;;) {
-            const { value, done } = await iterator.next();
+            const { value, done } = await events.iterator.next();
             if (done) return new Promise(() => {}); // stream ended: let the prompt decide
             const failure = detectUpstreamFailure(value, sessionId, state);
-            if (failure) return failure;
+            if (failure) failUpstream(client, sessionId, failure);
         }
     };
 
     try {
-        // Start reading events before sending, so an early failure is not missed.
-        const failed = nextFailure().then((failure) => ({ failure }));
-        failed.catch(() => {}); // may reject after the prompt already won
-        const prompt = fire().then((result) => ({ result }));
-        const outcome = await Promise.race([prompt, failed]);
-        if (outcome.failure) {
-            prompt.catch(() => {}); // the aborted prompt may reject; ignore it
-            await failUpstream(client, sessionId, outcome.failure);
-        }
-        const failure = fromApiError(outcome.result.data?.info?.error);
-        if (failure) await failUpstream(client, sessionId, failure);
-        return outcome.result;
+        return await Promise.race([sendPrompt(fire), watch()]);
     } finally {
-        try { await iterator.return?.(); } catch { /* stream already closed */ }
+        events.close();
     }
 }

@@ -9,7 +9,11 @@ import {
     createFailureState,
     detectUpstreamFailure,
     failUpstream,
+    KEEPALIVE_MS,
+    openEventStream,
     promptWithWatch,
+    readEvents,
+    sendPrompt,
     sendUpstreamError
 } from './upstream.js';
 
@@ -388,31 +392,32 @@ app.post('/v1/chat/completions', async (req, res) => {
              let hasStartedStreaming = false;
              const failureState = createFailureState();
              let keepaliveInterval;
+             let events;
+             res.on('close', () => events?.close());
 
              try {
-                 // 3. Send prompt (don't await - fire and forget)
-                 firePrompt().catch(err => console.warn('Prompt error:', err.message));
+                 // 3. Subscribe to real-time events (SSE) and wait for the connection
+                 events = await openEventStream(client);
 
-                 // 4. Subscribe to real-time events (SSE)
-                 const eventStreamResult = await client.event.subscribe();
-                 const eventStream = eventStreamResult.stream;
+                 // 4. Send prompt (not awaited: a failure surfaces through readEvents)
+                 const prompt = sendPrompt(firePrompt);
 
                  // Keepalive interval
                  keepaliveInterval = setInterval(() => {
                      if (!res.destroyed) {
                          res.write(': keepalive\n\n');
                      }
-                 }, 15000);
+                 }, KEEPALIVE_MS);
 
                  // Process events
-                 for await (const event of eventStream) {
+                 for await (const event of readEvents(events.iterator, prompt)) {
                      if (res.destroyed) break;
 
                      const eventData = event;
 
                      // Provider failure (rate limit etc.): fail with a real status instead of hanging
                      const failure = detectUpstreamFailure(eventData, sessionId, failureState);
-                     if (failure) await failUpstream(client, sessionId, failure);
+                     if (failure) failUpstream(client, sessionId, failure);
 
                      // Filter for our session
                      if (eventData.type === 'message.part.updated') {
@@ -566,6 +571,8 @@ app.post('/v1/chat/completions', async (req, res) => {
                      })}\n\n`);
                      res.end();
                  }
+             } finally {
+                 events?.close();
              }
          } else {
              // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
@@ -785,26 +792,27 @@ app.post('/v1/responses', async (req, res) => {
                 });
             };
 
-            try {
-                firePrompt().catch((err) => console.warn('Prompt error:', err.message));
+            let events;
+            res.on('close', () => events?.close());
 
-                const eventStreamResult = await client.event.subscribe();
-                const eventStream = eventStreamResult.stream;
+            try {
+                events = await openEventStream(client);
+                const prompt = sendPrompt(firePrompt);
 
                 keepaliveInterval = setInterval(() => {
                     if (!res.destroyed) {
                         emitStarted();
                         res.write(': keepalive\n\n');
                     }
-                }, 15000);
+                }, KEEPALIVE_MS);
 
-                for await (const event of eventStream) {
+                for await (const event of readEvents(events.iterator, prompt)) {
                     if (res.destroyed) {
                         break;
                     }
 
                     const failure = detectUpstreamFailure(event, sessionId, failureState);
-                    if (failure) await failUpstream(client, sessionId, failure);
+                    if (failure) failUpstream(client, sessionId, failure);
 
                     if (event.type === 'message.part.updated') {
                         const { part, delta } = event.properties;
@@ -935,7 +943,11 @@ app.post('/v1/responses', async (req, res) => {
                     });
                 } else {
                     console.error('Responses streaming error:', streamError);
-                    if (!res.destroyed) {
+                    if (!res.destroyed && !res.headersSent) {
+                        res.status(500).json({
+                            error: { message: 'Streaming error', details: streamError.message }
+                        });
+                    } else if (!res.destroyed) {
                         emitStarted();
                         sendResponseSseEvent(res, {
                             type: 'error',
@@ -946,6 +958,8 @@ app.post('/v1/responses', async (req, res) => {
                         res.end();
                     }
                 }
+            } finally {
+                events?.close();
             }
 
             return;

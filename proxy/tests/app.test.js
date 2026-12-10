@@ -58,6 +58,7 @@ jest.unstable_mockModule('@opencode-ai/sdk', () => {
 
                 return {
                     stream: (async function* () {
+                        yield { type: 'server.connected', properties: {} };
                         for (const event of mockEvents) {
                             yield event;
                         }
@@ -178,6 +179,7 @@ describe('Proxy OpenAI API', () => {
 
         client.event.subscribe.mockImplementationOnce(async () => ({
             stream: (async function* () {
+                yield { type: 'server.connected', properties: {} };
                 yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: 'The user is asking' } };
                 yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: ' a simple math question' } };
                 yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: '. The answer is 2.' } };
@@ -355,11 +357,30 @@ describe('Upstream failures (rate limits)', () => {
     const SID = 'test-session-id';
     let client;
 
-    const subscription = (events) => async () => ({
+    const connected = { type: 'server.connected', properties: {} };
+    // `then` runs after the listed events, to model a stream that stays open or is slow.
+    const subscription = (events, then) => async () => ({
         stream: (async function* () {
+            yield connected;
             for (const event of events) yield event;
+            if (then) yield* then();
         })()
     });
+    const never = () => new Promise(() => {});
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const apiError = (data) => ({
+        type: 'session.error',
+        properties: { sessionID: SID, error: { name: 'APIError', data } }
+    });
+    // Runs timers of exactly `from` ms after `to` ms instead.
+    const shorten = (name, from, to) => {
+        const real = global[name];
+        return jest.spyOn(global, name).mockImplementation((fn, ms, ...args) => real(fn, ms === from ? to : ms, ...args));
+    };
+    const endpoints = [
+        ['/v1/chat/completions', { messages: [{ role: 'user', content: 'Hello' }] }],
+        ['/v1/responses', { input: 'Hello' }]
+    ];
     const retryStatus = (message, next) => ({
         type: 'session.status',
         properties: { sessionID: SID, status: { type: 'retry', attempt: 1, message, next } }
@@ -417,7 +438,7 @@ describe('Upstream failures (rate limits)', () => {
         expect(res.statusCode).toEqual(429);
         expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(29);
         expect(res.body.error.type).toEqual('rate_limit_error');
-        expect(client.session.abort).toHaveBeenCalledWith({ path: { id: SID } });
+        expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
     });
 
     test('non-streaming chat returns 429 while the prompt call is still blocked on retries', async () => {
@@ -491,5 +512,105 @@ describe('Upstream failures (rate limits)', () => {
         const res = await post('/v1/responses', { model: 'opencode/big-pickle', input: 'Hi' });
 
         expect(res.statusCode).toEqual(429);
+    });
+
+    describe.each(endpoints)('%s', (path, body) => {
+        afterEach(() => jest.restoreAllMocks());
+
+        test('a successful prompt answers and closes an idle event stream', async () => {
+            let signal;
+            client.event.subscribe.mockImplementationOnce((options) => {
+                signal = options.signal;
+                return subscription([], async function* () { await never(); })();
+            });
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(200);
+            expect(signal.aborted).toBe(true);
+        });
+
+        test('the prompt is sent only after the event stream is connected', async () => {
+            const order = [];
+            client.session.prompt.mockImplementationOnce(() => { order.push('prompt'); return never(); });
+            client.event.subscribe.mockImplementationOnce(async () => ({
+                stream: (async function* () {
+                    await sleep(20);
+                    order.push('connected');
+                    yield connected;
+                    yield retryStatus('Rate Limited', Date.now() + 10_000);
+                })()
+            }));
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(429);
+            expect(order).toEqual(['connected', 'prompt']);
+        });
+
+        test('an event stream that never connects ends in a 502', async () => {
+            shorten('setTimeout', 10_000, 20);
+            client.event.subscribe.mockImplementationOnce(async () => ({
+                stream: (async function* () { await never(); })()
+            }));
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(502);
+        });
+
+        test.each([true, false])('a failed prompt call ends the request without an event (stream: %s)', async (stream) => {
+            client.session.prompt.mockImplementationOnce(async () => ({
+                error: { name: 'UnknownError', data: { message: 'boom' } },
+                response: { status: 500 }
+            }));
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            const res = await post(path, { ...body, stream });
+
+            expect(res.statusCode).toEqual(500);
+            expect(res.body.error.message).toEqual('boom');
+        });
+
+        test('an abort that never settles does not delay the error', async () => {
+            client.session.abort.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce(
+                subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
+            );
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(429);
+        });
+
+        test('a failure after the first keepalive is sent as an SSE event', async () => {
+            shorten('setInterval', 15_000, 5);
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
+                await sleep(40);
+                yield retryStatus('Rate Limited', Date.now() + 10_000);
+            }));
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.text).toContain(': keepalive');
+            expect(res.text).toContain('rate_limit_exceeded');
+        });
+    });
+
+    test.each([
+        ['0', 0, 0],
+        [new Date(Date.now() + 120_000).toUTCString(), 110, 121],
+        ['Sun Nov  6 08:49:37 1994', 0, 0]
+    ])('Retry-After "%s" is preserved', async (value, min, max) => {
+        client.event.subscribe.mockImplementationOnce(subscription([
+            apiError({ message: 'Slow down', statusCode: 429, responseHeaders: { 'retry-after': value } })
+        ]));
+
+        const res = await chat({ stream: true });
+
+        expect(res.header['retry-after']).toMatch(/^\d+$/);
+        expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(min);
+        expect(Number(res.header['retry-after'])).toBeLessThanOrEqual(max);
     });
 });
