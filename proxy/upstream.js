@@ -2,6 +2,8 @@
 // into real HTTP errors, instead of letting a request hang while OpenCode
 // retries a rate limit in the background.
 
+import { warpEnabled, switchToWarp } from './warp-client.js';
+
 const RATE_LIMIT_RE = /rate.?limit|too.?many.?requests|\b429\b|quota|usage (limit|exceeded)|free usage|exhaust/i;
 
 // A retry scheduled further out than this would look like a hang to the client.
@@ -38,9 +40,9 @@ export class UpstreamError extends Error {
     }
 }
 
-/** Per-request state: how many retries OpenCode reported. */
+/** Per-request state: how many retries OpenCode reported and whether it already switched to WARP. */
 export function createFailureState() {
-    return { retries: 0 };
+    return { retries: 0, switched: false };
 }
 
 function retryAfterFromHeaders(headers) {
@@ -101,16 +103,54 @@ export function detectUpstreamFailure(event, sessionId, state) {
     return null;
 }
 
+// Prompts in flight, and how many of them are waiting on the switch to WARP. Switching
+// cuts open connections, so it only runs when no other request is being served, and new
+// prompts wait for it to finish.
+let activePrompts = 0;
+let recovering = 0;
+let switching = null;
+
 /**
- * Throws an UpstreamError for the client, and stops OpenCode's own retry loop in the
- * background so a slow abort cannot delay the response.
+ * Handles a detected failure: either switches egress to WARP and returns (the caller
+ * re-sends the prompt) or throws an UpstreamError.
+ *
+ * `fromEvent` means OpenCode reported it on the event stream and may still be retrying,
+ * so the session is aborted. The abort is only awaited before a switch, so it cannot
+ * delay an error response.
  */
-export function failUpstream(client, sessionId, failure) {
+export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true } = {}) {
+    const retry = failure.kind === 'rate_limit' && warpEnabled() && !state.switched && canRetry();
     const warn = (reason) => console.warn('Failed to abort session:', reason);
-    client.session
+    const abort = () => client.session
         .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
         .then((result) => { if (result?.error) warn(JSON.stringify(result.error)); })
         .catch((err) => warn(err.message));
+
+    if (!retry) {
+        if (fromEvent) abort();
+        throw new UpstreamError(failure);
+    }
+
+    state.switched = true;
+    recovering += 1;
+    try {
+        await abort();
+        if (activePrompts > recovering) {
+            console.warn('Rate limited; not switching to WARP while other requests are in flight');
+        } else {
+            switching = switchToWarp(failure.retryAfter);
+            const result = await switching.finally(() => { switching = null; });
+            // The client may have disconnected during the switch.
+            if (result.changed && canRetry()) {
+                console.log('Rate limited; retrying through WARP');
+                return;
+            }
+            if (!result.changed) console.warn(`Rate limited; WARP did not help (${result.reason})`);
+        }
+    } finally {
+        recovering -= 1;
+    }
+
     throw new UpstreamError(failure);
 }
 
@@ -180,34 +220,86 @@ export async function* readEvents(iterator, prompt) {
     // Settles only on failure: a successful prompt leaves the events to finish the response.
     const failed = prompt.then(() => new Promise(() => {}));
     for (;;) {
-        const { value, done } = await Promise.race([iterator.next(), failed]);
+        // A read left over from a failed attempt is reused, so its event is not lost.
+        iterator.pending ??= iterator.next();
+        const { value, done } = await Promise.race([iterator.pending, failed]);
+        iterator.pending = null;
         if (done) return;
         yield value;
     }
 }
 
 /**
- * Non-streaming prompt that does not hang: runs the prompt while watching OpenCode
- * events, and fails as soon as a provider failure shows up.
- *
- * `fire()` sends the prompt for `sessionId` and returns the SDK promise.
+ * Streaming prompt: sends it and yields OpenCode events. On a provider failure it
+ * re-sends once through WARP, unless `canRetry()` says output already reached the client.
  */
-export async function promptWithWatch(client, sessionId, fire) {
+export async function* streamPrompt(client, iterator, session, { fire, renew, canRetry }) {
+    const state = createFailureState();
+    activePrompts += 1;
+    try {
+        for (;;) {
+            let failure = null;
+            let fromEvent = true;
+            if (switching) await switching;
+            try {
+                for await (const event of readEvents(iterator, sendPrompt(fire))) {
+                    failure = detectUpstreamFailure(event, session.id, state);
+                    if (failure) break;
+                    yield event;
+                }
+                if (!failure) return;
+            } catch (err) {
+                if (!(err instanceof UpstreamError)) throw err;
+                failure = err;
+                fromEvent = false;
+            }
+            await recoverOrThrow(client, session.id, failure, state, { canRetry, fromEvent });
+            await renew();
+        }
+    } finally {
+        activePrompts -= 1;
+    }
+}
+
+/**
+ * Non-streaming prompt that does not hang: runs the prompt while watching OpenCode
+ * events, and fails or switches to WARP as soon as a provider failure shows up.
+ *
+ * `session.id` may change when `renew()` runs before a retry.
+ * `fire()` sends the prompt for `session.id` and returns the SDK promise.
+ */
+export async function promptWithWatch(client, session, { fire, renew, canRetry }) {
     const state = createFailureState();
     const events = await openEventStream(client);
 
-    const watch = async () => {
-        for (;;) {
-            const { value, done } = await events.iterator.next();
-            if (done) return new Promise(() => {}); // stream ended: let the prompt decide
-            const failure = detectUpstreamFailure(value, sessionId, state);
-            if (failure) failUpstream(client, sessionId, failure);
-        }
+    // One reader at a time, so a leftover read never swallows events from a retry.
+    let pending = null;
+    const watch = () => {
+        pending ??= (async () => {
+            for (;;) {
+                const { value, done } = await events.iterator.next();
+                if (done) return new Promise(() => {}); // stream ended: let the prompt decide
+                const failure = detectUpstreamFailure(value, session.id, state);
+                if (failure) throw Object.assign(new UpstreamError(failure), { fromEvent: true });
+            }
+        })().finally(() => { pending = null; });
+        return pending;
     };
 
+    activePrompts += 1;
     try {
-        return await Promise.race([sendPrompt(fire), watch()]);
+        for (;;) {
+            if (switching) await switching;
+            try {
+                return await Promise.race([sendPrompt(fire), watch()]);
+            } catch (err) {
+                if (!(err instanceof UpstreamError)) throw err;
+                await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent) });
+                await renew();
+            }
+        }
     } finally {
+        activePrompts -= 1;
         events.close();
     }
 }

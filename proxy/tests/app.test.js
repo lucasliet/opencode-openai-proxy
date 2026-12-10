@@ -11,6 +11,11 @@ jest.unstable_mockModule('axios', () => ({
     }
 }));
 
+jest.unstable_mockModule('../warp-client.js', () => ({
+    warpEnabled: jest.fn(() => false),
+    switchToWarp: jest.fn(async () => ({ changed: false, reason: 'mock' }))
+}));
+
 jest.unstable_mockModule('@opencode-ai/sdk', () => {
     const client = {
         config: {
@@ -356,6 +361,7 @@ describe('Upstream failures (rate limits)', () => {
     const originalEnv = process.env;
     const SID = 'test-session-id';
     let client;
+    let warp;
 
     const connected = { type: 'server.connected', properties: {} };
     // `then` runs after the listed events, to model a stream that stays open or is slow.
@@ -396,10 +402,16 @@ describe('Upstream failures (rate limits)', () => {
         ...extra
     });
 
+    beforeAll(async () => {
+        warp = await import('../warp-client.js');
+    });
+
     beforeEach(() => {
         process.env = { ...originalEnv, OPENCODE_SERVER_PASSWORD: 'test-password' };
         client = createOpencodeClient();
         client.session.abort.mockClear();
+        warp.warpEnabled.mockReset().mockReturnValue(false);
+        warp.switchToWarp.mockReset().mockResolvedValue({ changed: false, reason: 'mock' });
     });
 
     afterAll(() => {
@@ -612,5 +624,169 @@ describe('Upstream failures (rate limits)', () => {
         expect(res.header['retry-after']).toMatch(/^\d+$/);
         expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(min);
         expect(Number(res.header['retry-after'])).toBeLessThanOrEqual(max);
+    });
+    describe('with WARP enabled', () => {
+        beforeEach(() => {
+            warp.warpEnabled.mockReturnValue(true);
+        });
+
+        test('switches to WARP and retries on a rate limit (streaming)', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            client.event.subscribe.mockImplementationOnce(
+                subscription([retryStatus('Rate Limited', Date.now() + 30_000), ...goodEvents])
+            );
+            const promptCalls = client.session.prompt.mock.calls.length;
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.text).toContain('Recovered');
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+            expect(client.session.prompt.mock.calls.length - promptCalls).toEqual(2);
+        });
+
+        test('switches to WARP and retries on a rate limit (non-streaming)', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            client.session.prompt
+                .mockImplementationOnce(() => new Promise(() => {}))
+                .mockImplementationOnce(async () => ({ data: { parts: [{ type: 'text', text: 'Recovered' }] } }));
+            client.event.subscribe.mockImplementationOnce(
+                subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
+            );
+
+            const res = await chat();
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.body.choices[0].message.content).toEqual('Recovered');
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+        });
+
+        test('returns the 429 when the new identity does not change the IP', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: false, oldIp: '1.1.1.1', reason: 'same IP' });
+            client.event.subscribe.mockImplementationOnce(
+                subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
+            );
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(429);
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+        });
+
+        test('switches only once per request, then returns 429', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true });
+            client.event.subscribe.mockImplementationOnce(subscription([
+                retryStatus('Rate Limited', Date.now() + 30_000),
+                retryStatus('Rate Limited', Date.now() + 30_000)
+            ]));
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(429);
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+        });
+
+        test('holds a new prompt until the switch to WARP is done', async () => {
+            let done;
+            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
+            client.event.subscribe.mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
+            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
+            const limited = chat().then((res) => res);
+            await sleep(30);
+            const sent = client.session.prompt.mock.calls.length;
+
+            const next = chat().then((res) => res);
+            await sleep(30);
+            expect(client.session.prompt.mock.calls.length).toEqual(sent);
+            done({ changed: false, reason: 'mock' });
+
+            expect((await limited).statusCode).toEqual(429);
+            expect((await next).statusCode).toEqual(200);
+        });
+
+        test('does not switch once output has reached the client', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            client.event.subscribe.mockImplementationOnce(
+                subscription([goodEvents[0], retryStatus('Rate Limited', Date.now() + 30_000)])
+            );
+
+            const res = await chat({ stream: true });
+
+            expect(res.text).toContain('rate_limit_error');
+            expect(warp.switchToWarp).not.toHaveBeenCalled();
+        });
+
+        test('switches when the prompt call itself is rate limited (streaming)', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            client.session.prompt
+                .mockImplementationOnce(async () => ({ error: { name: 'APIError', data: { statusCode: 429, message: 'Rate Limited' } } }))
+                .mockImplementationOnce(async () => ({ data: {} }));
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
+                await sleep(20);
+                yield* goodEvents;
+            }));
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.text).toContain('Recovered');
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+        });
+
+        const limitedPrompt = async () => ({ error: { name: 'APIError', data: { statusCode: 429, message: 'Rate Limited' } } });
+
+        test('does not abort when the prompt call fails and no retry follows', async () => {
+            warp.warpEnabled.mockReturnValue(false);
+            client.session.prompt.mockImplementationOnce(limitedPrompt);
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(429);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('does not switch while another request is in flight', async () => {
+            let finish;
+            client.session.prompt.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+            client.event.subscribe
+                .mockImplementationOnce(subscription([], async function* () { await never(); }))
+                .mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
+            const healthy = chat().then((res) => res);
+            await sleep(30);
+            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
+
+            const limited = await chat();
+            finish({ data: { parts: [{ type: 'text', text: 'Recovered' }] } });
+
+            expect(limited.statusCode).toEqual(429);
+            expect((await healthy).statusCode).toEqual(200);
+            expect(warp.switchToWarp).not.toHaveBeenCalled();
+        });
+
+        test('does not retry a previous_response_id request', async () => {
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            const first = await post('/v1/responses', { input: 'Hi', stream: true });
+            const id = /resp_[0-9a-f-]+/.exec(first.text)?.[0];
+            client.session.prompt.mockImplementationOnce(limitedPrompt);
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            const res = await post('/v1/responses', { input: 'Again', previous_response_id: id });
+
+            expect(res.statusCode).toEqual(429);
+            expect(warp.switchToWarp).not.toHaveBeenCalled();
+        });
+
+        test('does not switch for non-rate-limit failures', async () => {
+            client.event.subscribe.mockImplementationOnce(subscription([{
+                type: 'session.error',
+                properties: { sessionID: SID, error: { name: 'APIError', data: { message: 'Bad gateway', statusCode: 502, isRetryable: true } } }
+            }]));
+
+            const res = await chat({ stream: true });
+
+            expect(res.statusCode).toEqual(502);
+            expect(warp.switchToWarp).not.toHaveBeenCalled();
+        });
     });
 });

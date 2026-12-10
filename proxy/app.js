@@ -6,15 +6,11 @@ import axios from 'axios';
 import { createOpencodeClient } from '@opencode-ai/sdk';
 import {
     UpstreamError,
-    createFailureState,
-    detectUpstreamFailure,
-    failUpstream,
     KEEPALIVE_MS,
     openEventStream,
     promptWithWatch,
-    readEvents,
-    sendPrompt,
-    sendUpstreamError
+    sendUpstreamError,
+    streamPrompt
 } from './upstream.js';
 
 const app = express();
@@ -366,7 +362,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
         // 2. Create session
          const sessionRes = await client.session.create();
-         const sessionId = sessionRes.data?.id;
+         let sessionId = sessionRes.data?.id;
 
          if (!sessionId) {
              throw new Error('Failed to create session');
@@ -379,6 +375,13 @@ app.post('/v1/chat/completions', async (req, res) => {
              parts: allParts
          };
          const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+         // A retry after switching to WARP starts a fresh session so the failed prompt is not duplicated.
+         const session = { get id() { return sessionId; } };
+         const renewSession = async () => {
+             const fresh = await client.session.create();
+             if (!fresh.data?.id) throw new Error('Failed to create session');
+             sessionId = fresh.data.id;
+         };
 
          if (stream) {
              res.setHeader('Content-Type', 'text/event-stream');
@@ -390,7 +393,6 @@ app.post('/v1/chat/completions', async (req, res) => {
              let reasoningTokens = 0;
              let insideReasoning = false;
              let hasStartedStreaming = false;
-             const failureState = createFailureState();
              let keepaliveInterval;
              let events;
              res.on('close', () => events?.close());
@@ -398,9 +400,6 @@ app.post('/v1/chat/completions', async (req, res) => {
              try {
                  // 3. Subscribe to real-time events (SSE) and wait for the connection
                  events = await openEventStream(client);
-
-                 // 4. Send prompt (not awaited: a failure surfaces through readEvents)
-                 const prompt = sendPrompt(firePrompt);
 
                  // Keepalive interval
                  keepaliveInterval = setInterval(() => {
@@ -410,14 +409,16 @@ app.post('/v1/chat/completions', async (req, res) => {
                  }, KEEPALIVE_MS);
 
                  // Process events
-                 for await (const event of readEvents(events.iterator, prompt)) {
+                 // 4. Send the prompt and read its events (provider failures surface here)
+                 const attempts = streamPrompt(client, events.iterator, session, {
+                     fire: firePrompt,
+                     renew: renewSession,
+                     canRetry: () => !res.destroyed && !hasStartedStreaming
+                 });
+                 for await (const event of attempts) {
                      if (res.destroyed) break;
 
                      const eventData = event;
-
-                     // Provider failure (rate limit etc.): fail with a real status instead of hanging
-                     const failure = detectUpstreamFailure(eventData, sessionId, failureState);
-                     if (failure) failUpstream(client, sessionId, failure);
 
                      // Filter for our session
                      if (eventData.type === 'message.part.updated') {
@@ -576,7 +577,11 @@ app.post('/v1/chat/completions', async (req, res) => {
              }
          } else {
              // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
-             const responseRes = await promptWithWatch(client, sessionId, firePrompt);
+             const responseRes = await promptWithWatch(client, session, {
+                 fire: firePrompt,
+                 renew: renewSession,
+                 canRetry: () => !res.destroyed
+             });
 
              // Format content
              let content = '';
@@ -749,6 +754,14 @@ app.post('/v1/responses', async (req, res) => {
             parts: allParts
         };
         const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+        // After switching to WARP, a fresh session avoids duplicating the failed prompt.
+        // A previous_response_id session holds context, so those requests are never retried.
+        const session = { get id() { return sessionId; } };
+        const renewSession = async () => {
+            const fresh = await client.session.create();
+            if (!fresh.data?.id) throw new Error('Failed to create session');
+            sessionId = fresh.data.id;
+        };
 
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
@@ -759,7 +772,6 @@ app.post('/v1/responses', async (req, res) => {
             let reasoningText = '';
             let insideReasoning = false;
             let startedEmitted = false;
-            const failureState = createFailureState();
             let keepaliveInterval;
 
             // The opening events are held back until the first real event, so a provider
@@ -797,7 +809,6 @@ app.post('/v1/responses', async (req, res) => {
 
             try {
                 events = await openEventStream(client);
-                const prompt = sendPrompt(firePrompt);
 
                 keepaliveInterval = setInterval(() => {
                     if (!res.destroyed) {
@@ -806,13 +817,15 @@ app.post('/v1/responses', async (req, res) => {
                     }
                 }, KEEPALIVE_MS);
 
-                for await (const event of readEvents(events.iterator, prompt)) {
+                const attempts = streamPrompt(client, events.iterator, session, {
+                    fire: firePrompt,
+                    renew: renewSession,
+                    canRetry: () => !previousState && !res.destroyed && !completionText && !reasoningText
+                });
+                for await (const event of attempts) {
                     if (res.destroyed) {
                         break;
                     }
-
-                    const failure = detectUpstreamFailure(event, sessionId, failureState);
-                    if (failure) failUpstream(client, sessionId, failure);
 
                     if (event.type === 'message.part.updated') {
                         const { part, delta } = event.properties;
@@ -965,7 +978,11 @@ app.post('/v1/responses', async (req, res) => {
             return;
         }
 
-        const responseRes = await promptWithWatch(client, sessionId, firePrompt);
+        const responseRes = await promptWithWatch(client, session, {
+            fire: firePrompt,
+            renew: renewSession,
+            canRetry: () => !previousState && !res.destroyed
+        });
 
         const parts = responseRes.data?.parts || [];
         const content = parts
