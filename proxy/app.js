@@ -3,22 +3,22 @@ import express from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
 import axios from 'axios';
-import { createOpencodeClient } from '@opencode-ai/sdk';
-import { createStreamOutput } from './stream-output.js';
+import { OpenCode } from '@opencode/client';
+import { createToolStream } from './stream-tool.js';
 import {
     UpstreamError,
     KEEPALIVE_MS,
-    abortSession,
     createSession,
-    openEventStream,
     promptWithWatch,
-    sendUpstreamError,
     streamPrompt,
-    watchedPromptFetchOptions
+    sendUpstreamError
 } from './upstream.js';
 
 const app = express();
 const TARGET_PORT = 4097;
+const DEFAULT_PROVIDER_ID = 'opencode';
+const DEFAULT_MODEL_ID = 'big-pickle';
+const DEFAULT_MODEL_CREATED_UNIX = 1704067200;
 const RESPONSE_STATE_TTL_MS = 30 * 60 * 1000;
 const responseState = new Map();
 
@@ -36,9 +36,18 @@ setInterval(() => {
 }, 60 * 1000).unref();
 
 /**
+ * Resolves the configured OpenCode server password from v1 or v2 environment variables.
+ *
+ * @returns {string | undefined} Configured server password, if set
+ */
+function getServerPassword() {
+    return process.env.OPENCODE_SERVER_PASSWORD || process.env.OPENCODE_PASSWORD;
+}
+
+/**
  * Downloads an image and returns it as a data URI.
  * If the input is already a data URI, it returns it directly.
- * 
+ *
  * @param {string} url The image URL or data URI
  * @returns {Promise<string>} The image as a data URI
  */
@@ -58,99 +67,79 @@ async function getImageDataUri(url) {
 }
 
 /**
- * Creates and returns an OpenCode SDK client configured with authentication.
- * 
- * @returns {object} The OpenCode SDK client
+ * Creates and returns an OpenCode v2 client configured with target URL and Basic authentication.
+ *
+ * @returns {object} The OpenCode v2 client
  */
 function getClient() {
-    const serverPassword = process.env.OPENCODE_SERVER_PASSWORD;
-    const baseUrl = `http://127.0.0.1:${TARGET_PORT}`;
+    const serverPassword = getServerPassword();
+    const targetPort = process.env.OPENCODE_SERVER_PORT || TARGET_PORT;
+    const baseUrl = process.env.OPENCODE_SERVER_URL || `http://127.0.0.1:${targetPort}`;
     const headers = {};
-    
+
     if (serverPassword) {
         headers['Authorization'] = 'Basic ' + Buffer.from(`opencode:${serverPassword}`).toString('base64');
     }
 
-    return createOpencodeClient({ baseUrl, headers });
+    return OpenCode.make({ baseUrl, headers });
 }
 
 /**
- * Watches for premature HTTP client disconnects during a non-streaming prompt.
+ * Splits a `provider/model` identifier on the first slash so model IDs containing slashes remain intact.
  *
- * @param {import('express').Response} res Express response
- * @returns {{ signal: AbortSignal, stop: () => void }} Disconnect signal and listener cleanup
+ * @param {string | undefined} model Requested OpenAI model string
+ * @returns {{ providerId: string, modelId: string }} Parsed provider and model identifiers
  */
-function watchClientDisconnect(res) {
-    const controller = new AbortController();
-    const onClose = () => {
-        if (!res.writableEnded) controller.abort();
-    };
-    if (res.destroyed) controller.abort();
-    else res.once('close', onClose);
-    return {
-        signal: controller.signal,
-        stop: () => res.off('close', onClose)
-    };
-}
-
-/**
- * Adapts a normalized output action to the event shape consumed by the SSE formatters.
- *
- * @param {{ kind: string, text?: string }} action Normalized output action
- * @param {string} sessionId Current OpenCode session ID
- * @returns {object} Legacy-compatible stream event
- */
-function toStreamEvent(action, sessionId) {
-    if (action.kind === 'done') {
-        return { type: 'message.updated', properties: { info: { sessionID: sessionId, finish: action.finish || 'stop' } } };
-    }
-    return {
-        type: 'message.part.updated',
-        properties: { part: { sessionID: sessionId, type: action.kind }, delta: action.text }
-    };
-}
-
 function parseModel(model) {
-    if (model && model.includes('/')) {
-        const [providerId, modelId] = model.split('/');
-        return { providerId, modelId };
+    if (typeof model === 'string') {
+        const slashIndex = model.indexOf('/');
+        if (slashIndex > 0 && slashIndex < model.length - 1) {
+            return {
+                providerId: model.slice(0, slashIndex),
+                modelId: model.slice(slashIndex + 1)
+            };
+        }
     }
 
-    return { providerId: 'opencode', modelId: 'big-pickle' };
+    return { providerId: DEFAULT_PROVIDER_ID, modelId: DEFAULT_MODEL_ID };
 }
 
-async function buildPromptPartsAndSystem(messages) {
-    const allParts = [];
+/**
+ * Extracts text transcript, system instructions, and v2 file attachments from OpenAI-style messages.
+ *
+ * @param {Array<{ role: string, content: string | Array<Record<string, any>> }>} messages Request messages
+ * @returns {Promise<{ files: Array<{ uri: string, name: string }>, fullPromptText: string, systemPrompt: string }>} Prompt inputs
+ */
+async function buildPromptFilesAndSystem(messages) {
+    const files = [];
     let fullPromptText = '';
     let systemPrompt = '';
 
-    for (const m of messages) {
-        if (m.role === 'system') {
-            if (typeof m.content === 'string') {
-                systemPrompt += `${m.content}\n`;
-            } else if (Array.isArray(m.content)) {
-                systemPrompt += `${m.content.map((c) => c.text || '').join('\n')}\n`;
+    for (const message of messages) {
+        if (message.role === 'system' || message.role === 'developer') {
+            if (typeof message.content === 'string') {
+                systemPrompt += `${message.content}\n`;
+            } else if (Array.isArray(message.content)) {
+                systemPrompt += `${message.content.map((part) => part.text || '').join('\n')}\n`;
             }
             continue;
         }
 
-        const role = m.role === 'assistant' ? 'Assistant' : 'User';
+        const roleLabel = message.role === 'assistant' ? 'Assistant' : 'User';
 
-        if (typeof m.content === 'string') {
-            allParts.push({ type: 'text', text: m.content });
-            fullPromptText += `${role}: ${m.content}\n\n`;
+        if (typeof message.content === 'string') {
+            fullPromptText += `${roleLabel}: ${message.content}\n\n`;
             continue;
         }
 
-        if (!Array.isArray(m.content)) {
+        if (!Array.isArray(message.content)) {
             continue;
         }
 
-        for (const part of m.content) {
+        for (const part of message.content) {
             if (part.type === 'text' || part.type === 'input_text' || part.type === 'output_text') {
                 const text = part.text || '';
-                allParts.push({ type: 'text', text });
-                fullPromptText += `${role}: ${text}\n\n`;
+                fullPromptText += `${roleLabel}: ${text}\n\n`;
             } else if (part.type === 'image_url' || part.type === 'input_image') {
                 const url =
                     typeof part.image_url === 'string'
@@ -163,28 +152,31 @@ async function buildPromptPartsAndSystem(messages) {
 
                 try {
                     const dataUri = await getImageDataUri(url);
-                    const mime = dataUri.split(';')[0].split(':')[1];
-                    allParts.push({
-                        type: 'file',
-                        mime,
-                        url: dataUri,
-                        filename: 'image'
+                    files.push({
+                        uri: dataUri,
+                        name: 'image'
                     });
-                    fullPromptText += `${role}: [Image attached]\n\n`;
-                } catch (e) {
-                    console.warn('Skipping image due to error:', e.message);
+                    fullPromptText += `${roleLabel}: [Image attached]\n\n`;
+                } catch (error) {
+                    console.warn('Skipping image due to error:', error.message);
                 }
             }
         }
     }
 
     return {
-        allParts,
+        files,
         fullPromptText: fullPromptText.trim(),
         systemPrompt: systemPrompt.trim()
     };
 }
 
+/**
+ * Normalizes OpenAI Responses API `input` and `instructions` into an array of chat messages.
+ *
+ * @param {{ input: any, instructions?: string }} params Responses request parameters
+ * @returns {Array<{ role: string, content: any }>} Normalized messages
+ */
 function normalizeResponsesInputToMessages({ input, instructions }) {
     const messages = [];
 
@@ -245,6 +237,94 @@ function normalizeResponsesInputToMessages({ input, instructions }) {
     return messages;
 }
 
+/**
+ * Watches premature HTTP client disconnects and cleans listeners on every response finish.
+ *
+ * @param {import('express').Response} res Express response
+ * @returns {{ signal: AbortSignal, stop: () => void }} Disconnect signal and cleanup
+ */
+function watchClientDisconnect(res) {
+    const controller = new AbortController();
+    const stop = () => {
+        res.off('close', onClose);
+        res.off('finish', stop);
+    };
+    const onClose = () => {
+        if (!res.writableEnded) controller.abort();
+        stop();
+    };
+    if (res.destroyed) controller.abort();
+    else res.once('close', onClose);
+    res.once('finish', stop);
+    return { signal: controller.signal, stop };
+}
+
+/**
+ * Creates a new OpenCode v2 session or switches the model on an existing session,
+ * and registers durable system instructions when provided.
+ *
+ * @param {object} client OpenCode v2 client instance
+ * @param {{ existingSessionId?: string, providerId: string, modelId: string, systemPrompt: string }} options Session configuration
+ * @returns {Promise<string>} Ready session ID
+ */
+async function prepareSession(client, { existingSessionId, providerId, modelId, systemPrompt, signal }) {
+    const modelRef = { providerID: providerId, id: modelId };
+    let sessionId = existingSessionId;
+
+    if (!sessionId) {
+        sessionId = await createSession(client, { model: modelRef }, signal);
+    } else {
+        await client.session.switchModel({ sessionID: sessionId, model: modelRef }, { signal });
+    }
+
+    if (systemPrompt) {
+        await client.experimental.session.instructions.entry.put({
+            sessionID: sessionId,
+            key: 'system',
+            value: systemPrompt
+        }, { signal });
+    }
+
+    return sessionId;
+}
+
+/**
+ * Prepare a turn that can replay the original input in a fresh session.
+ *
+ * @param {object} client OpenCode v2 client instance
+ * @param {object} res Client response
+ * @param {object} options Model, instructions, input and optional continuation
+ * @returns {Promise<object>} Session state shared with the event reader
+ */
+async function prepareTurn(client, res, { fullPromptText, files, ...options }) {
+    const disconnect = watchClientDisconnect(res);
+    const turn = {
+        id: await prepareSession(client, { ...options, signal: disconnect.signal }),
+        signal: disconnect.signal,
+        closed: () => disconnect.signal.aborted || res.destroyed,
+        canRetry: () => !options.existingSessionId && !disconnect.signal.aborted && !res.headersSent,
+        renew: async () => {
+            turn.id = await prepareSession(client, { ...options, signal: disconnect.signal });
+        },
+        fire: (signal) => client.session.prompt({
+            sessionID: turn.id,
+            text: fullPromptText,
+            ...(files.length > 0 ? { files } : {})
+        }, {
+            signal: signal ? AbortSignal.any([disconnect.signal, signal]) : disconnect.signal
+        })
+    };
+    res.once('close', () => turn.close?.());
+    return turn;
+}
+
+/**
+ * Stores response-to-session mapping for Responses API `previous_response_id` continuation.
+ *
+ * @param {string} responseId Generated OpenAI response ID
+ * @param {{ sessionId: string, model: string }} state Session state to store
+ * @returns {void}
+ */
 function storeResponseState(responseId, state) {
     responseState.set(responseId, {
         ...state,
@@ -252,6 +332,12 @@ function storeResponseState(responseId, state) {
     });
 }
 
+/**
+ * Retrieves non-expired session state for a `previous_response_id`.
+ *
+ * @param {string} responseId Previously issued response ID
+ * @returns {{ sessionId: string, model: string, expiresAt: number } | null} Stored state or null
+ */
 function getResponseState(responseId) {
     const state = responseState.get(responseId);
     if (!state) {
@@ -266,6 +352,13 @@ function getResponseState(responseId) {
     return state;
 }
 
+/**
+ * Formats reasoning and answer text into inline `<think>` output when reasoning is present.
+ *
+ * @param {string} content Assistant answer text
+ * @param {string} reasoningContent Assistant reasoning text
+ * @returns {string} Combined text output
+ */
 function buildResponsesOutputText(content, reasoningContent) {
     if (!reasoningContent) {
         return content;
@@ -274,23 +367,140 @@ function buildResponsesOutputText(content, reasoningContent) {
     return `<think>\n${reasoningContent}\n</think>\n\n${content}`;
 }
 
-function buildResponsesUsage(promptText, content, reasoningContent) {
-    const inputTokens = Math.ceil(promptText.length / 4);
-    const outputTokens = Math.ceil((content.length + reasoningContent.length) / 4);
-    const reasoningTokens = Math.ceil(reasoningContent.length / 4);
+/**
+ * Resolves input, output, reasoning, and total token counts using provider metrics when available
+ * and falling back to character-length estimation.
+ *
+ * @param {string} promptText Prompt text sent to OpenCode
+ * @param {string} contentText Assistant output text
+ * @param {string} reasoningText Assistant reasoning text
+ * @param {{ input: number, output: number, reasoning: number } | null} [reportedTokens] Tokens reported by OpenCode
+ * @returns {{ inputTokens: number, outputTokens: number, reasoningTokens: number, totalTokens: number }} Resolved token counts
+ */
+function resolveTokenCounts(promptText, contentText, reasoningText, reportedTokens) {
+    const estimatedInput = Math.ceil(promptText.length / 4);
+    const estimatedContent = Math.ceil(contentText.length / 4);
+    const estimatedReasoning = Math.ceil(reasoningText.length / 4);
+
+    if (reportedTokens && (reportedTokens.input > 0 || reportedTokens.output > 0 || reportedTokens.reasoning > 0)) {
+        const inputTokens = reportedTokens.input > 0 ? reportedTokens.input : estimatedInput;
+        const reasoningTokens = reportedTokens.reasoning > 0 ? reportedTokens.reasoning : estimatedReasoning;
+        const outputTokens = reportedTokens.output > 0
+            ? Math.max(reportedTokens.output, reasoningTokens)
+            : estimatedContent + reasoningTokens;
+        return {
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            totalTokens: inputTokens + outputTokens
+        };
+    }
+
+    const outputTokens = Math.ceil((contentText.length + reasoningText.length) / 4);
+    return {
+        inputTokens: estimatedInput,
+        outputTokens,
+        reasoningTokens: estimatedReasoning,
+        totalTokens: estimatedInput + outputTokens
+    };
+}
+
+/**
+ * Builds an OpenAI Chat Completions usage object.
+ *
+ * @param {string} promptText Prompt text sent to OpenCode
+ * @param {string} contentText Assistant text output
+ * @param {string} reasoningText Assistant reasoning output
+ * @param {{ input: number, output: number, reasoning: number } | null} [reportedTokens] Provider token metrics
+ * @returns {object} Chat completions usage object
+ */
+function buildChatUsage(promptText, contentText, reasoningText, reportedTokens) {
+    const { inputTokens, outputTokens, reasoningTokens, totalTokens } = resolveTokenCounts(
+        promptText,
+        contentText,
+        reasoningText,
+        reportedTokens
+    );
+
+    return {
+        prompt_tokens: inputTokens,
+        completion_tokens: outputTokens,
+        total_tokens: totalTokens,
+        completion_tokens_details: {
+            reasoning_tokens: reasoningTokens
+        }
+    };
+}
+
+/**
+ * Builds an OpenAI Responses API usage object.
+ *
+ * @param {string} promptText Prompt text sent to OpenCode
+ * @param {string} contentText Assistant text output
+ * @param {string} reasoningText Assistant reasoning output
+ * @param {{ input: number, output: number, reasoning: number } | null} [reportedTokens] Provider token metrics
+ * @returns {object} Responses API usage object
+ */
+function buildResponsesUsage(promptText, contentText, reasoningText, reportedTokens) {
+    const { inputTokens, outputTokens, reasoningTokens, totalTokens } = resolveTokenCounts(
+        promptText,
+        contentText,
+        reasoningText,
+        reportedTokens
+    );
 
     return {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
-        total_tokens: inputTokens + outputTokens,
+        total_tokens: totalTokens,
         output_tokens_details: {
             reasoning_tokens: reasoningTokens
         }
     };
 }
 
+/**
+ * Writes a JSON payload formatted as an SSE `data:` frame.
+ *
+ * @param {import('express').Response} res Express response object
+ * @param {object} payload Event payload to serialize
+ * @returns {void}
+ */
 function sendResponseSseEvent(res, payload) {
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+/**
+ * Writes a single OpenAI Chat Completions streaming delta chunk.
+ *
+ * @param {import('express').Response} res Express response object
+ * @param {string} completionId Completion ID
+ * @param {string} modelLabel Full `provider/model` string
+ * @param {string} content Delta content string
+ * @returns {void}
+ */
+function writeChatDeltaChunk(res, completionId, modelLabel, content) {
+    res.write(`data: ${JSON.stringify({
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        model: modelLabel,
+        choices: [{
+            index: 0,
+            delta: { content },
+            finish_reason: null
+        }]
+    })}\n\n`);
+}
+
+/**
+ * Maps an OpenCode step finish value to an OpenAI chat finish reason.
+ *
+ * @param {string | undefined} stepFinish OpenCode step finish status
+ * @returns {'length' | 'stop'} OpenAI finish reason
+ */
+function mapFinishReason(stepFinish) {
+    return stepFinish === 'length' ? 'length' : 'stop';
 }
 
 // Auth Middleware
@@ -298,13 +508,13 @@ app.use((req, res, next) => {
     // Permite health check sem auth
     if (req.path === '/health') return next();
 
-    const serverPassword = process.env.OPENCODE_SERVER_PASSWORD;
-    
+    const serverPassword = getServerPassword();
+
     if (serverPassword) {
         const authHeader = req.headers.authorization;
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            return res.status(401).json({ 
-                error: { message: 'Missing or invalid Authorization header. Expected Bearer <OPENCODE_SERVER_PASSWORD>' } 
+            return res.status(401).json({
+                error: { message: 'Missing or invalid Authorization header. Expected Bearer <OPENCODE_SERVER_PASSWORD>' }
             });
         }
 
@@ -320,31 +530,20 @@ app.use((req, res, next) => {
 app.get('/v1/models', async (req, res) => {
     try {
         const client = getClient();
-        const providersRes = await client.config.providers();
-        const providersRaw = providersRes.data?.providers || [];
-        
-        const models = [];
-        
-        // Handle both Array and Object (SDK compatibility)
-        const providersList = Array.isArray(providersRaw) 
-            ? providersRaw 
-            : Object.entries(providersRaw).map(([id, info]) => ({ ...info, id }));
+        const modelsResponse = await client.model.list();
+        const modelsList = Array.isArray(modelsResponse?.data) ? modelsResponse.data : [];
 
-        providersList.forEach((providerInfo) => {
-            const providerId = providerInfo.id;
-            if (providerInfo.models) {
-                Object.entries(providerInfo.models).forEach(([modelId, modelData]) => {
-                    models.push({
-                        id: `${providerId}/${modelId}`,
-                        name: typeof modelData === 'object' ? (modelData.name || modelData.label || modelId) : modelId,
-                        object: 'model',
-                        created: (modelData && modelData.release_date) 
-                            ? Math.floor(new Date(modelData.release_date).getTime() / 1000) 
-                            : 1704067200, // Fallback to 2024-01-01
-                        owned_by: providerId
-                    });
-                });
-            }
+        const models = modelsList.map((modelInfo) => {
+            const modelSlug = modelInfo.modelID || modelInfo.id;
+            return {
+                id: `${modelInfo.providerID}/${modelSlug}`,
+                name: modelInfo.name || modelSlug,
+                object: 'model',
+                created: modelInfo.time?.released
+                    ? Math.floor(modelInfo.time.released / 1000)
+                    : DEFAULT_MODEL_CREATED_UNIX,
+                owned_by: modelInfo.providerID
+            };
         });
 
         res.json({
@@ -359,15 +558,13 @@ app.get('/v1/models', async (req, res) => {
 
 // Endpoint: POST /v1/chat/completions
 app.post('/v1/chat/completions', async (req, res) => {
-    const disconnect = watchClientDisconnect(res);
     try {
         const {
             messages,
             model,
             stream,
             tools,
-            tool_choice: toolChoice,
-            parallel_tool_calls: parallelToolCalls
+            tool_choice: toolChoice
         } = req.body || {};
 
         let ignoredTools = false;
@@ -383,315 +580,178 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
 
         const { providerId, modelId } = parseModel(model);
-
+        const modelLabel = `${providerId}/${modelId}`;
         const client = getClient();
 
-        console.log(`Using model: ${providerId}/${modelId}${stream ? ' (streaming)' : ''}`);
+        console.log(`Using model: ${modelLabel}${stream ? ' (streaming)' : ''}`);
 
-        const { allParts, fullPromptText, systemPrompt } = await buildPromptPartsAndSystem(messages);
-        
-        // 1. Set active model
-        try {
-            await client.config.update({
-                body: {
-                    activeModel: { providerID: providerId, modelID: modelId }
+        const { files, fullPromptText, systemPrompt } = await buildPromptFilesAndSystem(messages);
+        const turn = await prepareTurn(client, res, { providerId, modelId, systemPrompt, fullPromptText, files });
+
+        if (stream) {
+            res.setHeader('Content-Type', 'text/event-stream');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+
+            const completionId = `chatcmpl-${crypto.randomUUID()}`;
+            const toolStream = createToolStream();
+            let streamedText = '';
+            let streamedReasoning = '';
+            let insideReasoning = false;
+            let completed = false;
+            let lastFinish = 'stop';
+            const stepUsage = { input: 0, output: 0, reasoning: 0, hasReportedTokens: false };
+            let keepaliveInterval;
+            const reset = () => {
+                lastFinish = 'stop';
+                Object.assign(stepUsage, { input: 0, output: 0, reasoning: 0, hasReportedTokens: false });
+            };
+
+            try {
+                keepaliveInterval = setInterval(() => {
+                    if (!res.destroyed) {
+                        res.write(': keepalive\n\n');
+                    }
+                }, KEEPALIVE_MS);
+
+                for await (const event of streamPrompt(client, turn, reset)) {
+                    if (res.destroyed) break;
+
+                    const toolUpdate = toolStream.consume(event);
+                    if (toolUpdate) {
+                        if (!insideReasoning) {
+                            writeChatDeltaChunk(res, completionId, modelLabel, '<think>\n');
+                            insideReasoning = true;
+                        }
+                        streamedReasoning += toolUpdate;
+                        writeChatDeltaChunk(res, completionId, modelLabel, toolUpdate);
+                        continue;
+                    }
+
+                    const eventPayload = event.data;
+
+                    if (event.type === 'session.reasoning.delta') {
+                        const delta = eventPayload.delta;
+                        if (!delta) continue;
+                        if (!insideReasoning) {
+                            writeChatDeltaChunk(res, completionId, modelLabel, '<think>\n');
+                            insideReasoning = true;
+                        }
+                        streamedReasoning += delta;
+                        writeChatDeltaChunk(res, completionId, modelLabel, delta);
+                    } else if (event.type === 'session.text.delta') {
+                        const delta = eventPayload.delta;
+                        if (!delta) continue;
+                        if (insideReasoning) {
+                            writeChatDeltaChunk(res, completionId, modelLabel, '\n</think>\n\n');
+                            insideReasoning = false;
+                        }
+                        streamedText += delta;
+                        writeChatDeltaChunk(res, completionId, modelLabel, delta);
+                    } else if (event.type === 'session.step.ended') {
+                        if (eventPayload.finish && eventPayload.finish !== 'tool-calls') {
+                            lastFinish = mapFinishReason(eventPayload.finish);
+                        }
+                        if (eventPayload.tokens) {
+                            stepUsage.input += eventPayload.tokens.input || 0;
+                            stepUsage.output += eventPayload.tokens.output || 0;
+                            stepUsage.reasoning += eventPayload.tokens.reasoning || 0;
+                            stepUsage.hasReportedTokens = true;
+                        }
+                    } else if (event.type === 'session.execution.succeeded') {
+                        if (insideReasoning) {
+                            writeChatDeltaChunk(res, completionId, modelLabel, '\n</think>\n\n');
+                            insideReasoning = false;
+                        }
+
+                        const usage = buildChatUsage(
+                            fullPromptText,
+                            streamedText,
+                            streamedReasoning,
+                            stepUsage.hasReportedTokens ? stepUsage : null
+                        );
+
+                        const finalChunk = {
+                            id: completionId,
+                            object: 'chat.completion.chunk',
+                            created: Math.floor(Date.now() / 1000),
+                            model: modelLabel,
+                            choices: [{
+                                index: 0,
+                                delta: {},
+                                finish_reason: lastFinish
+                            }],
+                            usage
+                        };
+                        if (ignoredTools) {
+                            finalChunk.metadata = { tools_support: 'tools/function calling is not enabled in this branch yet and was ignored' };
+                        }
+                        res.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
+                        res.write('data: [DONE]\n\n');
+                        completed = true;
+                        clearInterval(keepaliveInterval);
+                        res.end();
+                        break;
+                    }
                 }
-            });
-        } catch (confError) {
-            console.warn('Failed to set active model:', confError.message);
+
+                clearInterval(keepaliveInterval);
+                if (!completed && !res.destroyed) {
+                    throw new UpstreamError({
+                        status: 502,
+                        kind: 'upstream',
+                        message: 'OpenCode event stream closed before completion'
+                    });
+                }
+            } catch (streamError) {
+                clearInterval(keepaliveInterval);
+                if (streamError instanceof UpstreamError) {
+                    console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
+                    sendUpstreamError(res, streamError);
+                } else if (!res.destroyed && !res.headersSent) {
+                    console.error('Streaming error:', streamError);
+                    res.status(500).json({
+                        error: {
+                            message: 'Streaming error',
+                            details: streamError.message
+                        }
+                    });
+                } else if (!res.destroyed) {
+                    console.error('Streaming error:', streamError);
+                    res.write(`data: ${JSON.stringify({
+                        error: { message: streamError.message }
+                    })}\n\n`);
+                    res.end();
+                }
+            }
+            return;
         }
 
-        // 2. Create session
-         let sessionId = await createSession(client, disconnect.signal);
+        const turnResult = await promptWithWatch(client, turn);
+        const content = turnResult.text;
+        const reasoningContent = turnResult.reasoning;
+        const usage = buildChatUsage(fullPromptText, content, reasoningContent, turnResult.tokens);
+        const finalContent = buildResponsesOutputText(content, reasoningContent);
 
-         const promptBody = {
-             model: { providerID: providerId, modelID: modelId },
-             prompt: fullPromptText.trim(),
-             system: systemPrompt.trim(),
-             parts: allParts
-         };
-         const firePrompt = (watched = false, signal) => client.session.prompt({
-             path: { id: sessionId },
-             body: promptBody,
-             ...(watched ? watchedPromptFetchOptions() : {}),
-             ...(signal ? { signal } : {})
-         });
-         // A retry after switching to WARP starts a fresh session so the failed prompt is not duplicated.
-         const session = { get id() { return sessionId; } };
-         const renewSession = async () => {
-             sessionId = await createSession(client, disconnect.signal);
-         };
-
-         if (stream) {
-             res.setHeader('Content-Type', 'text/event-stream');
-             res.setHeader('Cache-Control', 'no-cache');
-             res.setHeader('Connection', 'keep-alive');
-
-             const id = `chatcmpl-${crypto.randomUUID()}`;
-             let completionTokens = 0;
-             let reasoningTokens = 0;
-             let insideReasoning = false;
-             let hasStartedStreaming = false;
-             let keepaliveInterval;
-             let events;
-             const output = createStreamOutput(session);
-             res.on('close', () => events?.close());
-
-             try {
-                 // 3. Subscribe to real-time events (SSE) and wait for the connection
-                 events = await openEventStream(client, disconnect.signal);
-
-                 // Keepalive interval
-                 keepaliveInterval = setInterval(() => {
-                     if (!res.destroyed) {
-                         res.write(': keepalive\n\n');
-                     }
-                 }, KEEPALIVE_MS);
-
-                 // Process events
-                 // 4. Send the prompt and read its events (provider failures surface here)
-                 const attempts = streamPrompt(client, events.iterator, session, {
-                     fire: (signal) => firePrompt(true, signal),
-                     renew: renewSession,
-                     canRetry: () => !res.destroyed && !hasStartedStreaming,
-                     signal: disconnect.signal
-                 });
-                 attemptLoop: for await (const event of attempts) {
-                     for (const action of output.consume(event)) {
-                         const eventData = toStreamEvent(action, sessionId);
-                         if (res.destroyed) break attemptLoop;
-
-                     // Filter for our session
-                     if (eventData.type === 'message.part.updated') {
-                         const { part, delta } = eventData.properties;
-                         
-                         // Skip if not our session
-                         if (part.sessionID !== sessionId) continue;
-
-                         // Handle reasoning parts
-                         if (part.type === 'reasoning') {
-                             if (delta) {
-                                 if (!insideReasoning) {
-                                     res.write(`data: ${JSON.stringify({
-                                         id,
-                                         object: 'chat.completion.chunk',
-                                         created: Math.floor(Date.now() / 1000),
-                                         model: `${providerId}/${modelId}`,
-                                         choices: [{
-                                             index: 0,
-                                             delta: { content: '<think>\n' },
-                                             finish_reason: null
-                                         }]
-                                     })}\n\n`);
-                                     insideReasoning = true;
-                                     hasStartedStreaming = true;
-                                 }
-
-                                 reasoningTokens += Math.ceil(delta.length / 4);
-                                 res.write(`data: ${JSON.stringify({
-                                     id,
-                                     object: 'chat.completion.chunk',
-                                     created: Math.floor(Date.now() / 1000),
-                                     model: `${providerId}/${modelId}`,
-                                     choices: [{
-                                         index: 0,
-                                         delta: { content: delta },
-                                         finish_reason: null
-                                     }]
-                                 })}\n\n`);
-                             }
-                         }
-                         // Handle text parts
-                         else if (part.type === 'text') {
-                             // Close reasoning tag if we were inside it
-                             if (insideReasoning) {
-                                 res.write(`data: ${JSON.stringify({
-                                     id,
-                                     object: 'chat.completion.chunk',
-                                     created: Math.floor(Date.now() / 1000),
-                                     model: `${providerId}/${modelId}`,
-                                     choices: [{
-                                         index: 0,
-                                         delta: { content: '\n</think>\n\n' },
-                                         finish_reason: null
-                                     }]
-                                 })}\n\n`);
-                                 insideReasoning = false;
-                             }
-
-                             if (delta) {
-                                 completionTokens += Math.ceil(delta.length / 4);
-                                 res.write(`data: ${JSON.stringify({
-                                     id,
-                                     object: 'chat.completion.chunk',
-                                     created: Math.floor(Date.now() / 1000),
-                                     model: `${providerId}/${modelId}`,
-                                     choices: [{
-                                         index: 0,
-                                         delta: { content: delta },
-                                         finish_reason: null
-                                     }]
-                                 })}\n\n`);
-                                 hasStartedStreaming = true;
-                             }
-                         }
-                     }
-
-                     // Check if message is complete
-                     if (eventData.type === 'message.updated') {
-                         const messageInfo = eventData.properties?.info;
-                         
-                         if (messageInfo?.sessionID === sessionId && messageInfo?.finish) {
-                             // Close reasoning tag if still open
-                             if (insideReasoning) {
-                                 res.write(`data: ${JSON.stringify({
-                                     id,
-                                     object: 'chat.completion.chunk',
-                                     created: Math.floor(Date.now() / 1000),
-                                     model: `${providerId}/${modelId}`,
-                                     choices: [{
-                                         index: 0,
-                                         delta: { content: '\n</think>\n\n' },
-                                         finish_reason: null
-                                     }]
-                                 })}\n\n`);
-                             }
-
-                             // Calculate usage
-                             const promptTokens = Math.ceil(fullPromptText.length / 4);
-                             const usage = {
-                                 prompt_tokens: promptTokens,
-                                 completion_tokens: completionTokens + reasoningTokens,
-                                 total_tokens: promptTokens + completionTokens + reasoningTokens,
-                                 completion_tokens_details: {
-                                     reasoning_tokens: reasoningTokens
-                                 }
-                             };
-
-                             const finalChunk = {
-                                 id,
-                                 object: 'chat.completion.chunk',
-                                 created: Math.floor(Date.now() / 1000),
-                                 model: `${providerId}/${modelId}`,
-                                 choices: [{
-                                     index: 0,
-                                     delta: {},
-                                     finish_reason: messageInfo.finish
-                                 }],
-                                 usage
-                             };
-                             if (ignoredTools) {
-                                 finalChunk.metadata = { tools_support: 'tools/function calling is not enabled in this branch yet and was ignored' };
-                             }
-                             res.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
-                             res.write('data: [DONE]\n\n');
-                             clearInterval(keepaliveInterval);
-                             res.end();
-                             break attemptLoop;
-                         }
-                     }
-                 }
-                 }
-
-                 clearInterval(keepaliveInterval);
-             } catch (streamError) {
-                 clearInterval(keepaliveInterval);
-                 if (disconnect.signal.aborted && streamError.kind !== 'client_disconnect') {
-                     await abortSession(client, sessionId);
-                 }
-                 if (streamError instanceof UpstreamError) {
-                     console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
-                     sendUpstreamError(res, streamError);
-                 } else if (!res.destroyed && !res.headersSent) {
-                     console.error('Streaming error:', streamError);
-                     res.status(500).json({ 
-                         error: { 
-                             message: 'Streaming error',
-                             details: streamError.message
-                         } 
-                     });
-                 } else if (!res.destroyed) {
-                     console.error('Streaming error:', streamError);
-                     res.write(`data: ${JSON.stringify({
-                         error: { message: streamError.message }
-                     })}\n\n`);
-                     res.end();
-                 }
-             } finally {
-                 events?.close();
-             }
-         } else {
-             // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
-             const responseRes = await promptWithWatch(client, session, {
-                 fire: (signal) => firePrompt(true, signal),
-                 renew: renewSession,
-                 canRetry: () => !res.destroyed,
-                 signal: disconnect.signal
-             });
-
-             // Format content
-             let content = '';
-             let reasoningContent = '';
-             const parts = responseRes.data?.parts || [];
-             
-             content = parts
-                 .filter(p => p.type === 'text')
-                 .map(p => p.text)
-                 .join('\n');
-                 
-             reasoningContent = parts
-                 .filter(p => p.type === 'reasoning')
-                 .map(p => p.text)
-                 .join('\n');
-
-             if (!content && responseRes.data) {
-                 const data = responseRes.data;
-                 if (typeof data === 'string') content = data;
-                 else content = data?.message || JSON.stringify(data);
-             }
-             
-             // Calculate usage
-             const promptTokens = fullPromptText.length / 4; 
-             const completionTokens = content.length / 4;
-             const reasoningTokens = reasoningContent.length / 4;
-             const totalTokens = promptTokens + completionTokens + reasoningTokens;
-
-             const usage = {
-                 prompt_tokens: Math.ceil(promptTokens),
-                 completion_tokens: Math.ceil(completionTokens + reasoningTokens),
-                 total_tokens: Math.ceil(totalTokens),
-                 completion_tokens_details: {
-                     reasoning_tokens: Math.ceil(reasoningTokens)
-                 }
-             };
-
-             // Combine reasoning into content for non-streaming
-             let finalContent = content;
-             if (reasoningContent) {
-                 finalContent = `<think>\n${reasoningContent}\n</think>\n\n${content}`;
-             }
-
-             const result = {
-                 id: `chatcmpl-${crypto.randomUUID()}`,
-                 object: 'chat.completion',
-                 created: Math.floor(Date.now() / 1000),
-                 model: `${providerId}/${modelId}`,
-                 choices: [{
-                     index: 0,
-                     message: {
-                         role: 'assistant',
-                         content: finalContent
-                     },
-                     finish_reason: 'stop'
-                 }],
-                 usage: usage
-             };
-             if (ignoredTools) {
-                 result.metadata = { tools_support: 'tools/function calling is not enabled in this branch yet and was ignored' };
-             }
-             return res.json(result);
-         }
-
+        const result = {
+            id: `chatcmpl-${crypto.randomUUID()}`,
+            object: 'chat.completion',
+            created: Math.floor(Date.now() / 1000),
+            model: modelLabel,
+            choices: [{
+                index: 0,
+                message: {
+                    role: 'assistant',
+                    content: finalContent
+                },
+                finish_reason: mapFinishReason(turnResult.finish)
+            }],
+            usage
+        };
+        if (ignoredTools) {
+            result.metadata = { tools_support: 'tools/function calling is not enabled in this branch yet and was ignored' };
+        }
+        return res.json(result);
     } catch (error) {
         if (error instanceof UpstreamError) {
             console.warn(`Upstream ${error.status}: ${error.message}`);
@@ -699,19 +759,16 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
         console.error('Proxy Processing Error:', error);
         const errorMessage = error.response?.data?.error?.message || error.message || 'Unknown error';
-        res.status(500).json({ 
-            error: { 
+        res.status(500).json({
+            error: {
                 message: 'Internal Proxy Error',
                 details: errorMessage
-            } 
+            }
         });
-    } finally {
-        disconnect.stop();
     }
 });
 
 app.post('/v1/responses', async (req, res) => {
-    const disconnect = watchClientDisconnect(res);
     try {
         const {
             input,
@@ -720,8 +777,7 @@ app.post('/v1/responses', async (req, res) => {
             stream,
             previous_response_id: previousResponseId,
             tools,
-            tool_choice: toolChoice,
-            parallel_tool_calls: parallelToolCalls
+            tool_choice: toolChoice
         } = req.body || {};
 
         let ignoredTools = false;
@@ -757,24 +813,10 @@ app.post('/v1/responses', async (req, res) => {
             }
         }
 
-        const selectedModel = model || previousState?.model || 'opencode/big-pickle';
+        const selectedModel = model || previousState?.model || `${DEFAULT_PROVIDER_ID}/${DEFAULT_MODEL_ID}`;
         const { providerId, modelId } = parseModel(selectedModel);
+        const modelLabel = `${providerId}/${modelId}`;
         const client = getClient();
-
-        try {
-            await client.config.update({
-                body: {
-                    activeModel: { providerID: providerId, modelID: modelId }
-                }
-            });
-        } catch (confError) {
-            console.warn('Failed to set active model:', confError.message);
-        }
-
-        let sessionId = previousState?.sessionId;
-        if (!sessionId) {
-            sessionId = await createSession(client, disconnect.signal);
-        }
 
         const messages = normalizeResponsesInputToMessages({ input, instructions });
         if (messages.length === 0) {
@@ -786,30 +828,19 @@ app.post('/v1/responses', async (req, res) => {
             });
         }
 
-        const { allParts, fullPromptText, systemPrompt } = await buildPromptPartsAndSystem(messages);
+        const { files, fullPromptText, systemPrompt } = await buildPromptFilesAndSystem(messages);
+        const turn = await prepareTurn(client, res, {
+            existingSessionId: previousState?.sessionId,
+            fullPromptText,
+            files,
+            providerId,
+            modelId,
+            systemPrompt
+        });
 
         const createdAt = Math.floor(Date.now() / 1000);
         const responseId = `resp_${crypto.randomUUID()}`;
         const outputMessageId = `msg_${crypto.randomUUID()}`;
-
-        const promptBody = {
-            model: { providerID: providerId, modelID: modelId },
-            prompt: fullPromptText,
-            system: systemPrompt,
-            parts: allParts
-        };
-        const firePrompt = (watched = false, signal) => client.session.prompt({
-            path: { id: sessionId },
-            body: promptBody,
-            ...(watched ? watchedPromptFetchOptions() : {}),
-            ...(signal ? { signal } : {})
-        });
-        // After switching to WARP, a fresh session avoids duplicating the failed prompt.
-        // A previous_response_id session holds context, so those requests are never retried.
-        const session = { get id() { return sessionId; } };
-        const renewSession = async () => {
-            sessionId = await createSession(client, disconnect.signal);
-        };
 
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
@@ -817,10 +848,14 @@ app.post('/v1/responses', async (req, res) => {
             res.setHeader('Connection', 'keep-alive');
 
             let completionText = '';
-            let reasoningText = '';
+            let rawReasoningText = '';
             let outputText = '';
+            const toolStream = createToolStream();
             let insideReasoning = false;
             let startedEmitted = false;
+            let completed = false;
+            const stepUsage = { input: 0, output: 0, reasoning: 0, hasReportedTokens: false };
+            const reset = () => Object.assign(stepUsage, { input: 0, output: 0, reasoning: 0, hasReportedTokens: false });
             let keepaliveInterval;
 
             // The opening events are held back until the first real event, so a provider
@@ -835,7 +870,7 @@ app.post('/v1/responses', async (req, res) => {
                         object: 'response',
                         created_at: createdAt,
                         status: 'in_progress',
-                        model: `${providerId}/${modelId}`
+                        model: modelLabel
                     }
                 });
 
@@ -853,13 +888,7 @@ app.post('/v1/responses', async (req, res) => {
                 });
             };
 
-            let events;
-            const output = createStreamOutput(session);
-            res.on('close', () => events?.close());
-
             try {
-                events = await openEventStream(client, disconnect.signal);
-
                 keepaliveInterval = setInterval(() => {
                     if (!res.destroyed) {
                         emitStarted();
@@ -867,148 +896,181 @@ app.post('/v1/responses', async (req, res) => {
                     }
                 }, KEEPALIVE_MS);
 
-                const attempts = streamPrompt(client, events.iterator, session, {
-                    fire: (signal) => firePrompt(true, signal),
-                    renew: renewSession,
-                    canRetry: () => !previousState && !res.destroyed && !completionText && !reasoningText,
-                    signal: disconnect.signal
-                });
-                attemptLoop: for await (const attemptEvent of attempts) {
-                    for (const action of output.consume(attemptEvent)) {
-                        const event = toStreamEvent(action, sessionId);
-                        if (res.destroyed) break attemptLoop;
-
-                    if (event.type === 'message.part.updated') {
-                        const { part, delta } = event.properties;
-                        if (part.sessionID !== sessionId || !delta) {
-                            continue;
-                        }
-                        emitStarted();
-
-                        if (part.type === 'reasoning') {
-                            if (!insideReasoning) {
-                                sendResponseSseEvent(res, {
-                                    type: 'response.output_text.delta',
-                                    response_id: responseId,
-                                    output_index: 0,
-                                    content_index: 0,
-                                    delta: '<think>\n'
-                                });
-                                reasoningText += '<think>\n';
-                                outputText += '<think>\n';
-                                insideReasoning = true;
-                            }
-
-                            sendResponseSseEvent(res, {
-                                type: 'response.output_text.delta',
-                                response_id: responseId,
-                                output_index: 0,
-                                content_index: 0,
-                                delta
-                            });
-                            reasoningText += delta;
-                            outputText += delta;
-                        } else if (part.type === 'text') {
-                            if (insideReasoning) {
-                                sendResponseSseEvent(res, {
-                                    type: 'response.output_text.delta',
-                                    response_id: responseId,
-                                    output_index: 0,
-                                    content_index: 0,
-                                    delta: '\n</think>\n\n'
-                                });
-                                reasoningText += '\n</think>\n\n';
-                                outputText += '\n</think>\n\n';
-                                insideReasoning = false;
-                            }
-
-                            sendResponseSseEvent(res, {
-                                type: 'response.output_text.delta',
-                                response_id: responseId,
-                                output_index: 0,
-                                content_index: 0,
-                                delta
-                            });
-                            completionText += delta;
-                            outputText += delta;
-                        }
+                for await (const event of streamPrompt(client, turn, reset)) {
+                    if (res.destroyed) {
+                        break;
                     }
 
-                    if (event.type === 'message.updated') {
-                        const messageInfo = event.properties?.info;
-                        if (messageInfo?.sessionID === sessionId && messageInfo?.finish) {
-                            emitStarted();
-                            if (insideReasoning) {
-                                sendResponseSseEvent(res, {
-                                    type: 'response.output_text.delta',
-                                    response_id: responseId,
-                                    output_index: 0,
-                                    content_index: 0,
-                                    delta: '\n</think>\n\n'
-                                });
-                                reasoningText += '\n</think>\n\n';
-                                outputText += '\n</think>\n\n';
-                            }
-
-                            const usage = buildResponsesUsage(fullPromptText, completionText, reasoningText);
-
+                    const toolUpdate = toolStream.consume(event);
+                    if (toolUpdate) {
+                        emitStarted();
+                        if (!insideReasoning) {
                             sendResponseSseEvent(res, {
-                                type: 'response.output_item.done',
+                                type: 'response.output_text.delta',
                                 response_id: responseId,
                                 output_index: 0,
-                                item: {
+                                content_index: 0,
+                                delta: '<think>\n'
+                            });
+                            outputText += '<think>\n';
+                            outputText += '<think>\n';
+                            insideReasoning = true;
+                        }
+                        sendResponseSseEvent(res, {
+                            type: 'response.output_text.delta',
+                            response_id: responseId,
+                            output_index: 0,
+                            content_index: 0,
+                            delta: toolUpdate
+                        });
+                        rawReasoningText += toolUpdate;
+                        outputText += toolUpdate;
+                        continue;
+                    }
+
+                    const eventPayload = event.data;
+
+                    if (event.type === 'session.reasoning.delta') {
+                        const delta = eventPayload.delta;
+                        if (!delta) continue;
+                        emitStarted();
+
+                        if (!insideReasoning) {
+                            sendResponseSseEvent(res, {
+                                type: 'response.output_text.delta',
+                                response_id: responseId,
+                                output_index: 0,
+                                content_index: 0,
+                                delta: '<think>\n'
+                            });
+                            outputText += '<think>\n';
+                            insideReasoning = true;
+                        }
+
+                        sendResponseSseEvent(res, {
+                            type: 'response.output_text.delta',
+                            response_id: responseId,
+                            output_index: 0,
+                            content_index: 0,
+                            delta
+                        });
+                        rawReasoningText += delta;
+                        outputText += delta;
+                    } else if (event.type === 'session.text.delta') {
+                        const delta = eventPayload.delta;
+                        if (!delta) continue;
+                        emitStarted();
+
+                        if (insideReasoning) {
+                            sendResponseSseEvent(res, {
+                                type: 'response.output_text.delta',
+                                response_id: responseId,
+                                output_index: 0,
+                                content_index: 0,
+                                delta: '\n</think>\n\n'
+                            });
+                            outputText += '\n</think>\n\n';
+                            insideReasoning = false;
+                        }
+
+                        sendResponseSseEvent(res, {
+                            type: 'response.output_text.delta',
+                            response_id: responseId,
+                            output_index: 0,
+                            content_index: 0,
+                            delta
+                        });
+                        completionText += delta;
+                        outputText += delta;
+                    } else if (event.type === 'session.step.ended') {
+                        if (eventPayload.tokens) {
+                            stepUsage.input += eventPayload.tokens.input || 0;
+                            stepUsage.output += eventPayload.tokens.output || 0;
+                            stepUsage.reasoning += eventPayload.tokens.reasoning || 0;
+                            stepUsage.hasReportedTokens = true;
+                        }
+                    } else if (event.type === 'session.execution.succeeded') {
+                        emitStarted();
+                        if (insideReasoning) {
+                            sendResponseSseEvent(res, {
+                                type: 'response.output_text.delta',
+                                response_id: responseId,
+                                output_index: 0,
+                                content_index: 0,
+                                delta: '\n</think>\n\n'
+                            });
+                            outputText += '\n</think>\n\n';
+                            insideReasoning = false;
+                        }
+
+                        const usage = buildResponsesUsage(
+                            fullPromptText,
+                            completionText,
+                            rawReasoningText,
+                            stepUsage.hasReportedTokens ? stepUsage : null
+                        );
+                        const finalStreamText = outputText;
+
+                        sendResponseSseEvent(res, {
+                            type: 'response.output_item.done',
+                            response_id: responseId,
+                            output_index: 0,
+                            item: {
+                                id: outputMessageId,
+                                type: 'message',
+                                role: 'assistant',
+                                status: 'completed',
+                                content: [{ type: 'output_text', text: finalStreamText }]
+                            }
+                        });
+
+                        const finalResponseEvent = {
+                            type: 'response.completed',
+                            response: {
+                                id: responseId,
+                                object: 'response',
+                                created_at: createdAt,
+                                status: 'completed',
+                                model: modelLabel,
+                                output: [{
                                     id: outputMessageId,
                                     type: 'message',
                                     role: 'assistant',
                                     status: 'completed',
-                                    content: [{ type: 'output_text', text: outputText }]
-                                }
-                            });
-
-                            const finalResponseEvent = {
-                                type: 'response.completed',
-                                response: {
-                                    id: responseId,
-                                    object: 'response',
-                                    created_at: createdAt,
-                                    status: 'completed',
-                                    model: `${providerId}/${modelId}`,
-                                    output: [{
-                                        id: outputMessageId,
-                                        type: 'message',
-                                        role: 'assistant',
-                                        status: 'completed',
-                                        content: [{ type: 'output_text', text: outputText }]
-                                    }],
-                                    usage,
-                                    error: null
-                                }
-                            };
-                            if (ignoredTools) {
-                                finalResponseEvent.response.metadata = { tools_support: 'tools/function calling for /v1/responses is not enabled in this branch yet and was ignored' };
+                                    content: [{ type: 'output_text', text: finalStreamText }]
+                                }],
+                                usage,
+                                error: null
                             }
-                            sendResponseSseEvent(res, finalResponseEvent);
-
-                            storeResponseState(responseId, {
-                                sessionId,
-                                model: `${providerId}/${modelId}`
-                            });
-
-                            res.write('data: [DONE]\n\n');
-                            clearInterval(keepaliveInterval);
-                            res.end();
-                            break attemptLoop;
+                        };
+                        if (ignoredTools) {
+                            finalResponseEvent.response.metadata = { tools_support: 'tools/function calling for /v1/responses is not enabled in this branch yet and was ignored' };
                         }
+                        sendResponseSseEvent(res, finalResponseEvent);
+
+                        storeResponseState(responseId, {
+                            sessionId: turn.id,
+                            model: modelLabel
+                        });
+
+                        res.write('data: [DONE]\n\n');
+                        completed = true;
+                        clearInterval(keepaliveInterval);
+                        res.end();
+                        break;
                     }
                 }
-                }
 
                 clearInterval(keepaliveInterval);
+                if (!completed && !res.destroyed) {
+                    throw new UpstreamError({
+                        status: 502,
+                        kind: 'upstream',
+                        message: 'OpenCode event stream closed before completion'
+                    });
+                }
             } catch (streamError) {
                 clearInterval(keepaliveInterval);
-                if (disconnect.signal.aborted && streamError.kind !== 'client_disconnect') {
-                    await abortSession(client, sessionId);
-                }
                 if (streamError instanceof UpstreamError) {
                     console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
                     sendUpstreamError(res, streamError, {
@@ -1031,36 +1093,23 @@ app.post('/v1/responses', async (req, res) => {
                         res.end();
                     }
                 }
-            } finally {
-                events?.close();
             }
 
             return;
         }
 
-        const responseRes = await promptWithWatch(client, session, {
-            fire: (signal) => firePrompt(true, signal),
-            renew: renewSession,
-            canRetry: () => !previousState && !res.destroyed,
-            signal: disconnect.signal
-        });
-
-        const parts = responseRes.data?.parts || [];
-        const content = parts
-            .filter((p) => p.type === 'text')
-            .map((p) => p.text)
-            .join('\n');
-        const reasoningContent = parts
-            .filter((p) => p.type === 'reasoning')
-            .map((p) => p.text)
-            .join('\n');
-
-        const finalOutputText = buildResponsesOutputText(content, reasoningContent);
-        const usage = buildResponsesUsage(fullPromptText, content, reasoningContent);
+        const turnResult = await promptWithWatch(client, turn);
+        const finalOutputText = buildResponsesOutputText(turnResult.text, turnResult.reasoning);
+        const usage = buildResponsesUsage(
+            fullPromptText,
+            turnResult.text,
+            turnResult.reasoning,
+            turnResult.tokens
+        );
 
         storeResponseState(responseId, {
-            sessionId,
-            model: `${providerId}/${modelId}`
+            sessionId: turn.id,
+            model: modelLabel
         });
 
         const result = {
@@ -1068,7 +1117,7 @@ app.post('/v1/responses', async (req, res) => {
             object: 'response',
             created_at: createdAt,
             status: 'completed',
-            model: `${providerId}/${modelId}`,
+            model: modelLabel,
             output: [{
                 id: outputMessageId,
                 type: 'message',
@@ -1100,8 +1149,6 @@ app.post('/v1/responses', async (req, res) => {
                 details: errorMessage
             }
         });
-    } finally {
-        disconnect.stop();
     }
 });
 
