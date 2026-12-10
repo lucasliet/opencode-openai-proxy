@@ -29,6 +29,7 @@ jest.unstable_mockModule('@opencode-ai/sdk', () => {
             update: jest.fn(async () => ({}))
         },
         session: {
+            abort: jest.fn(async () => ({})),
             create: jest.fn(async () => ({
                 data: { id: 'test-session-id' }
             })),
@@ -346,5 +347,149 @@ describe('Proxy OpenAI API', () => {
             });
 
         expect(res.statusCode).toEqual(200);
+    });
+});
+
+describe('Upstream failures (rate limits)', () => {
+    const originalEnv = process.env;
+    const SID = 'test-session-id';
+    let client;
+
+    const subscription = (events) => async () => ({
+        stream: (async function* () {
+            for (const event of events) yield event;
+        })()
+    });
+    const retryStatus = (message, next) => ({
+        type: 'session.status',
+        properties: { sessionID: SID, status: { type: 'retry', attempt: 1, message, next } }
+    });
+    const goodEvents = [
+        { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: SID }, delta: 'Recovered' } },
+        { type: 'message.updated', properties: { info: { sessionID: SID, finish: 'stop' } } }
+    ];
+    const post = (path, body) => request(app).post(path).set('Authorization', 'Bearer test-password').send(body);
+    const chat = (extra = {}) => post('/v1/chat/completions', {
+        model: 'opencode/big-pickle',
+        messages: [{ role: 'user', content: 'Hello' }],
+        ...extra
+    });
+
+    beforeEach(() => {
+        process.env = { ...originalEnv, OPENCODE_SERVER_PASSWORD: 'test-password' };
+        client = createOpencodeClient();
+        client.session.abort.mockClear();
+    });
+
+    afterAll(() => {
+        process.env = originalEnv;
+    });
+
+    test('OpenCode free-tier limit message is treated as a rate limit', async () => {
+        client.event.subscribe.mockImplementationOnce(subscription([
+            retryStatus('Free usage exceeded, subscribe to Go https://opencode.ai/go', Date.now() + 3_600_000)
+        ]));
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(429);
+        expect(res.body.error.code).toEqual('rate_limit_exceeded');
+    });
+
+    test('an unrecognised message with a very long retry wait fails instead of hanging', async () => {
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Something new', Date.now() + 3_600_000)])
+        );
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(502);
+        expect(client.session.abort).toHaveBeenCalled();
+    });
+
+    test('streaming chat returns a real 429 with Retry-After instead of hanging', async () => {
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
+        );
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(429);
+        expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(29);
+        expect(res.body.error.type).toEqual('rate_limit_error');
+        expect(client.session.abort).toHaveBeenCalledWith({ path: { id: SID } });
+    });
+
+    test('non-streaming chat returns 429 while the prompt call is still blocked on retries', async () => {
+        client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Too Many Requests', Date.now() + 5_000)])
+        );
+
+        const res = await chat();
+
+        expect(res.statusCode).toEqual(429);
+        expect(res.body.error.code).toEqual('rate_limit_exceeded');
+        expect(client.session.abort).toHaveBeenCalled();
+    });
+
+    test('a session.error with a 429 status code uses the provider retry-after header', async () => {
+        client.event.subscribe.mockImplementationOnce(subscription([{
+            type: 'session.error',
+            properties: {
+                sessionID: SID,
+                error: { name: 'APIError', data: { message: 'Slow down', statusCode: 429, isRetryable: true, responseHeaders: { 'retry-after': '42' } } }
+            }
+        }]));
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(429);
+        expect(res.header['retry-after']).toEqual('42');
+        expect(res.body.error.message).toEqual('Slow down');
+    });
+
+    test('repeated non-rate-limit retries give up with a 502', async () => {
+        client.event.subscribe.mockImplementationOnce(subscription(
+            Array.from({ length: 4 }, () => retryStatus('Connection reset', Date.now() + 1_000))
+        ));
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(502);
+        expect(res.body.error.type).toEqual('api_error');
+    });
+
+    test('a single non-rate-limit retry is tolerated', async () => {
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Connection reset', Date.now() + 1_000), ...goodEvents])
+        );
+
+        const res = await chat({ stream: true });
+
+        expect(res.statusCode).toEqual(200);
+        expect(res.text).toContain('Recovered');
+    });
+
+    test('/v1/responses streaming returns a real 429', async () => {
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
+        );
+
+        const res = await post('/v1/responses', { model: 'opencode/big-pickle', input: 'Hi', stream: true });
+
+        expect(res.statusCode).toEqual(429);
+        expect(res.body.error.type).toEqual('rate_limit_error');
+    });
+
+    test('/v1/responses non-streaming returns a real 429', async () => {
+        client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
+        );
+
+        const res = await post('/v1/responses', { model: 'opencode/big-pickle', input: 'Hi' });
+
+        expect(res.statusCode).toEqual(429);
     });
 });
