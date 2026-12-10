@@ -1,6 +1,6 @@
 # OpenCode AI - Docker Image with OpenAI Compatibility
 
-This Docker image provides a complete and optimized environment to run the [OpenCode AI](https://opencode.ai) server. It includes an integrated Translation Layer (Proxy) that makes OpenCode compatible with any tool that supports the OpenAI API.
+This Docker image provides a complete and optimized environment to run the [OpenCode AI](https://opencode.ai) v2 server (`@opencode/cli` / `opencode2`). It includes an integrated Translation Layer (Proxy) powered by `@opencode/client` that makes OpenCode compatible with any tool that supports the OpenAI API.
 
 ## 🌟 Key Features
 
@@ -58,11 +58,11 @@ docker run -d \
 
 ## 🤖 OpenAI API Usage (Proxy)
 
-The proxy translates OpenAI format calls to the internal OpenCode SDK transparently.
+The proxy translates OpenAI format calls to the internal OpenCode v2 API via `@opencode/client` transparently.
 
 - **Base URL:** `http://localhost:4096/v1`
-- **API Key:** Use the password defined in `OPENCODE_SERVER_PASSWORD`.
-- **Models:** Use the `provider/model-id` format. Examples: `opencode/big-pickle` (Free), `anthropic/claude-3-5-sonnet`.
+- **API Key:** Use the password defined in `OPENCODE_SERVER_PASSWORD` (or `OPENCODE_PASSWORD`).
+- **Models:** Use the `provider/model-id` format. Examples: `opencode/big-pickle` (Free), `anthropic/claude-3-5-sonnet`, `openrouter/meta/muse-ember-1.1:free`.
 
 ### Chat Completion Example (Sync)
 ```bash
@@ -135,6 +135,7 @@ The image is built on top of `node:lts-slim` to ensure it is lightweight and com
 ```bash
 docker build -t opencode-api .
 ```
+You can override the installed `@opencode/cli` version with `--build-arg OPENCODE_VERSION=2.5.1`.
 
 ### Internal Orchestration
-The container uses [`entrypoint.sh`](./entrypoint.sh) to start the OpenCode server in the background, wait for the health check, and then bring up the Express Proxy in the foreground.
+The container uses [`entrypoint.sh`](./entrypoint.sh) to start the OpenCode v2 server (`opencode2 serve`) in the background, wait for the `/api/info` readiness check, and then bring up the Express Proxy in the foreground.
