@@ -500,12 +500,26 @@ app.use((req, res, next) => {
     next();
 });
 
+/**
+ * Wait briefly for v2 to populate the catalog after the first model lookup.
+ * @param {object} client OpenCode client
+ * @returns {Promise<object[]>} Available models, possibly empty after startup
+ */
+async function listModels(client) {
+    let catalog = await client.model.list();
+    for (const delay of [150, 350, 750, 1500]) {
+        if (catalog?.data?.length !== 0) break;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        catalog = await client.model.list();
+    }
+    return Array.isArray(catalog?.data) ? catalog.data : [];
+}
+
 // Endpoint: GET /v1/models
 app.get('/v1/models', async (req, res) => {
     try {
         const client = getClient();
-        const modelsResponse = await client.model.list();
-        const modelsList = Array.isArray(modelsResponse?.data) ? modelsResponse.data : [];
+        const modelsList = await listModels(client);
 
         const models = modelsList.map((modelInfo) => {
             const modelSlug = modelInfo.modelID || modelInfo.id;
