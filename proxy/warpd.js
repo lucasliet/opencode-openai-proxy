@@ -32,22 +32,22 @@ const MAX_RESET_S = 86_400;
 
 let onWarp = false;
 let wireproxy = null; // kept running after switching back, so open tunnels can finish
+let draining = null;
 let inflight = null;
 let switchedAt = 0;
 let failure = { at: 0, result: null };
 let backTimer = null;
-const tunnels = new Set();
+const warpTunnels = new Set();
 
 fs.mkdirSync(DIR, { recursive: true });
 
 // ---------------------------------------------------------------- forwarder
 
-function track(...sockets) {
-    for (const s of sockets) {
-        tunnels.add(s);
-        s.on('close', () => tunnels.delete(s));
-        s.on('error', () => s.destroy());
-    }
+/** Tie both socket lifetimes together, including during the CONNECT handshake. */
+function track(client, upstream) {
+    client.on('error', () => client.destroy());
+    client.on('close', () => upstream.destroy());
+    upstream.on('close', () => client.destroy());
 }
 
 function pipeTunnel(client, upstream, head) {
@@ -55,8 +55,6 @@ function pipeTunnel(client, upstream, head) {
     if (head.length) upstream.write(head);
     upstream.pipe(client);
     client.pipe(upstream);
-    upstream.on('close', () => client.destroy());
-    client.on('close', () => upstream.destroy());
 }
 
 function connectDirect(target, client, head) {
@@ -71,6 +69,11 @@ function connectViaWarp(target, client, head) {
         upstream.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
     });
     track(client, upstream);
+    warpTunnels.add(upstream);
+    upstream.once('close', () => {
+        warpTunnels.delete(upstream);
+        stopIfDrained();
+    });
     let buf = Buffer.alloc(0);
     const onData = (chunk) => {
         buf = Buffer.concat([buf, chunk]);
@@ -104,12 +107,6 @@ forwarder.on('connect', (req, client, head) => {
     if (process.env.WARPD_DEBUG) console.log(`warpd: CONNECT ${req.url} (${onWarp ? 'warp' : 'direct'})`);
     (onWarp ? connectViaWarp : connectDirect)(req.url, client, head);
 });
-
-/** Drops live tunnels so pooled keep-alive connections cannot keep using the old IP. */
-function dropTunnels() {
-    for (const s of tunnels) s.destroy();
-    tunnels.clear();
-}
 
 // ------------------------------------------------------------- WARP identity
 
@@ -161,7 +158,6 @@ async function startWireproxy() {
             if (onWarp) {
                 console.warn('wireproxy exited; falling back to direct egress');
                 onWarp = false;
-                dropTunnels();
             }
         });
         if (proc.pid) fs.writeFileSync(PID_FILE, String(proc.pid));
@@ -203,7 +199,6 @@ async function doSwitch() {
         if (newIp && newIp !== oldIp) {
             onWarp = true;
             switchedAt = Date.now();
-            dropTunnels();
             console.log(`warpd: egress IP ${oldIp} -> ${newIp}`);
             return { changed: true, oldIp, newIp };
         }
@@ -215,6 +210,12 @@ async function doSwitch() {
     return { changed: false, oldIp, reason };
 }
 
+/** Release the shared listener only after the last WARP tunnel closes. */
+function stopIfDrained() {
+    if (onWarp || warpTunnels.size || !wireproxy) return;
+    draining = stopWireproxy().finally(() => { draining = null; });
+}
+
 /** Sends new connections direct again. Open WARP tunnels are left to finish. */
 function scheduleDirect(resetAfter) {
     const seconds = Math.min(Math.max(resetAfter || DEFAULT_RESET_S, MIN_RESET_S), MAX_RESET_S);
@@ -222,6 +223,7 @@ function scheduleDirect(resetAfter) {
     backTimer = setTimeout(() => {
         console.log('warpd: rate limit should have reset; going back to the direct IP');
         onWarp = false;
+        stopIfDrained();
     }, seconds * 1000);
 }
 
@@ -231,6 +233,9 @@ function switchToWarp(resetAfter) {
         // A request sent just before the switch is worth retrying; later ones hit WARP's own limit.
         const changed = Date.now() - switchedAt < JUST_SWITCHED_MS;
         return Promise.resolve({ changed, reason: 'already on WARP' });
+    }
+    if (warpTunnels.size || draining) {
+        return Promise.resolve({ changed: false, reason: 'previous WARP tunnels still draining' });
     }
     // Back off after a failure so registrations are not hammered.
     if (failure.result && Date.now() - failure.at < FAILED_COOLDOWN_MS) return Promise.resolve(failure.result);

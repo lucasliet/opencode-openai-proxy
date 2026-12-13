@@ -103,9 +103,8 @@ export function detectUpstreamFailure(event, sessionId, state) {
     return null;
 }
 
-// Prompts in flight, and how many of them are waiting on the switch to WARP. Switching
-// cuts open connections, so it only runs when no other request is being served, and new
-// prompts wait for it to finish.
+// Prompts in flight, and how many of them are waiting on the switch to WARP.
+// New prompts wait for the route decision; existing tunnels keep their original route.
 let activePrompts = 0;
 let recovering = 0;
 let switching = null;
