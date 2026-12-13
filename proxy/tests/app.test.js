@@ -200,6 +200,16 @@ describe('Proxy OpenAI API', () => {
             created: 1704067200,
             owned_by: 'opencode'
         });
+        expect(client.model.list).toHaveBeenCalledTimes(1);
+    });
+
+    test('GET /v1/models waits for the initial v2 catalog to populate', async () => {
+        client.model.list.mockResolvedValueOnce({ data: [] });
+
+        const res = await request(app).get('/v1/models').set('Authorization', 'Bearer test-password');
+
+        expect(res.body.data[0].id).toBe('opencode/big-pickle');
+        expect(client.model.list).toHaveBeenCalledTimes(2);
     });
 
     test('POST /v1/chat/completions should return chat completion', async () => {
