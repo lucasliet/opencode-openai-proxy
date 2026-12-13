@@ -27,8 +27,33 @@ if [[ "$1" == "opencode" && "$2" == "serve" ]]; then
     # Start the OpenCode server in the background
     # We ensure it listens on 4097 (Internal)
     # The CMD in Dockerfile already sets --port 4097, so "$@" carries that.
+    # Optional: WARP egress for OpenCode's provider traffic (opt-in).
+    # warpd runs in this container; only the OpenCode process gets HTTPS_PROXY.
+    OPENCODE_ENV=()
+    if [[ "$WARP_ENABLED" == "true" ]]; then
+        echo "WARP_ENABLED=true: starting warpd..."
+        WARPD_STATUS="http://127.0.0.1:${WARPD_CONTROL_PORT:-4099}/status"
+        if command -v wgcf > /dev/null && command -v wireproxy > /dev/null; then
+            # Restarted if it dies: OpenCode's HTTPS traffic goes through it.
+            ( while true; do gosu node node /usr/src/proxy/warpd.js; sleep 2; done ) &
+            for _ in $(seq 1 20); do
+                curl -sf "$WARPD_STATUS" > /dev/null && break
+                sleep 0.5
+            done
+        fi
+        if curl -sf "$WARPD_STATUS" > /dev/null; then
+            OPENCODE_ENV=(
+                "HTTPS_PROXY=http://127.0.0.1:${WARPD_FORWARD_PORT:-4098}" "https_proxy=http://127.0.0.1:${WARPD_FORWARD_PORT:-4098}"
+                "NO_PROXY=localhost,127.0.0.1" "no_proxy=localhost,127.0.0.1"
+            )
+        else
+            echo "warpd did not start; continuing without WARP."
+            export WARP_ENABLED=false
+        fi
+    fi
+
     echo "Starting OpenCode Server on internal port 4097..."
-    gosu node "$@" &
+    env "${OPENCODE_ENV[@]}" gosu node "$@" &
     SERVER_PID=$!
     
     # Wait for the server to be responsive

@@ -12,6 +12,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && gosu --version \
     && rm -rf /var/lib/apt/lists/*
 
+# Optional WARP egress (only used when WARP_ENABLED=true): wgcf creates anonymous WARP
+# identities, wireproxy runs the WireGuard tunnel in userspace (no NET_ADMIN or TUN needed).
+ARG WGCF_VERSION=2.3.1
+ARG WIREPROXY_VERSION=1.1.3
+RUN dpkgArch="$(dpkg --print-architecture | awk -F- '{ print $NF }')" \
+    && case "$dpkgArch" in \
+        amd64) wgcfSha=4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8; \
+               wireproxySha=e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c ;; \
+        arm64) wgcfSha=710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301; \
+               wireproxySha=370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6 ;; \
+        *) echo "WARP is not available on $dpkgArch; skipping" >&2; exit 0 ;; \
+    esac \
+    && curl -fsSLo /usr/local/bin/wgcf "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_${dpkgArch}" \
+    && echo "$wgcfSha  /usr/local/bin/wgcf" | sha256sum -c - \
+    && chmod +x /usr/local/bin/wgcf \
+    && curl -fsSLo /tmp/wireproxy.tar.gz "https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_${dpkgArch}.tar.gz" \
+    && echo "$wireproxySha  /tmp/wireproxy.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/wireproxy.tar.gz -C /usr/local/bin wireproxy \
+    && rm /tmp/wireproxy.tar.gz \
+    && wgcf --help > /dev/null && wireproxy -v
+
 # Instala o OpenCode globalmente via NPM
 RUN npm install -g opencode-ai
 
