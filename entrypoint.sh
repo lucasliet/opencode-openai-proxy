@@ -60,7 +60,7 @@ if [[ "$1" == "opencode" && "$2" == "serve" ]]; then
     echo "Waiting for OpenCode Server to become available..."
     MAX_RETRIES=30
     COUNT=0
-    while ! curl -s http://127.0.0.1:4097/global/health > /dev/null; do
+    while ! curl -s --max-time 2 http://127.0.0.1:4097/global/health > /dev/null; do
         if [ $COUNT -ge $MAX_RETRIES ]; then
             echo "Timeout waiting for OpenCode Server."
             kill $SERVER_PID
