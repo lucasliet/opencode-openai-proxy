@@ -137,7 +137,7 @@ export async function recoverOrThrow(client, sessionId, failure, state, { canRet
         if (activePrompts > recovering) {
             console.warn('Rate limited; not switching to WARP while other requests are in flight');
         } else {
-            switching = switchToWarp(failure.retryAfter);
+            switching = switchToWarp();
             const result = await switching.finally(() => { switching = null; });
             // The client may have disconnected during the switch.
             if (result.changed && canRetry()) {
