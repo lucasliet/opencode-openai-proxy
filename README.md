@@ -1,6 +1,6 @@
 # OpenCode AI - Docker Image with OpenAI Compatibility
 
-This Docker image provides a complete and optimized environment to run the [OpenCode AI](https://opencode.ai) server. It includes an integrated Translation Layer (Proxy) that makes OpenCode compatible with any tool that supports the OpenAI API.
+This Docker image provides a complete and optimized environment to run the [OpenCode AI](https://opencode.ai) v2 server (`@opencode/cli` / `opencode2`). It includes an integrated Translation Layer (Proxy) powered by `@opencode/client` that makes OpenCode compatible with any tool that supports the OpenAI API.
 
 ## 🌟 Key Features
 
@@ -24,6 +24,7 @@ Use the provided [`docker-compose.yml`](./docker-compose.yml) to spin up the ser
    ```env
    OPENCODE_SERVER_PASSWORD=your_secret_password
    ```
+   For OpenCode v2, `OPENCODE_PASSWORD` takes precedence when both variables are set; `OPENCODE_SERVER_PASSWORD` remains the legacy fallback.
 
 2. Start the container:
    ```bash
@@ -58,11 +59,11 @@ docker run -d \
 
 ## 🤖 OpenAI API Usage (Proxy)
 
-The proxy translates OpenAI format calls to the internal OpenCode SDK transparently.
+The proxy translates OpenAI format calls to the internal OpenCode v2 API via `@opencode/client` transparently.
 
 - **Base URL:** `http://localhost:4096/v1`
-- **API Key:** Use the password defined in `OPENCODE_SERVER_PASSWORD`.
-- **Models:** Use the `provider/model-id` format. Examples: `opencode/big-pickle` (Free), `anthropic/claude-3-5-sonnet`.
+- **API Key:** Use the password defined in `OPENCODE_SERVER_PASSWORD` (or `OPENCODE_PASSWORD`).
+- **Models:** Use the `provider/model-id` format. Examples: `opencode/big-pickle` (Free), `anthropic/claude-3-5-sonnet`, `openrouter/meta/muse-ember-1.1:free`.
 
 ### Chat Completion Example (Sync)
 ```bash
@@ -114,7 +115,7 @@ Streaming requests can get a real error status only until the stream starts: at 
 
 ## ⏱️ Upstream Timeouts
 
-When the default HTTP client times out after 300 seconds, the proxy returns a `504` and aborts the OpenCode session instead of returning a generic `500` and leaving the session running. If a streaming response has already started, the timeout is sent as a final SSE error event.
+OpenCode v2 enqueues prompts quickly, so long-running work is bounded by session activity rather than a blocking prompt request. If the event stream stalls, the proxy returns `504` and interrupts the OpenCode session. If a streaming response has already started, the timeout is sent as a final SSE error event.
 
 By default, streaming and non-streaming requests fail after `60000` ms without session progress. Set `UPSTREAM_IDLE_TIMEOUT_MS` to change this limit, or to `0` to disable it:
 
@@ -122,7 +123,7 @@ By default, streaming and non-streaming requests fail after `60000` ms without s
 docker run -e UPSTREAM_IDLE_TIMEOUT_MS=120000 ...
 ```
 
-Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies. If the HTTP client disconnects before a response completes, the proxy cancels the prompt fetch and aborts the OpenCode session.
+Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, turns have no absolute time cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog entirely; larger values are capped at `300000` ms. If the event stream ends before `session.execution.succeeded`, the proxy returns `502` immediately and interrupts the session rather than waiting for a fallback. If the HTTP client disconnects before a response completes, the proxy cancels the prompt fetch and interrupts the OpenCode session.
 
 ## 🧪 Automated Tests
 
@@ -147,6 +148,7 @@ The image is built on top of `node:lts-slim` to ensure it is lightweight and com
 ```bash
 docker build -t opencode-api .
 ```
+You can override the installed `@opencode/cli` version with `--build-arg OPENCODE_VERSION=2.5.1`.
 
 ### Internal Orchestration
-The container uses [`entrypoint.sh`](./entrypoint.sh) to start the OpenCode server in the background, wait for the health check, and then bring up the Express Proxy in the foreground.
+The container uses [`entrypoint.sh`](./entrypoint.sh) to start the OpenCode v2 server (`opencode2 serve`) in the background, wait for the `/api/info` readiness check, and then bring up the Express Proxy in the foreground.

@@ -1,7 +1,13 @@
 import request from 'supertest';
 import { jest } from '@jest/globals';
 
-// Define mock before importing the app
+let lastPromptText = '';
+const switchToWarp = jest.fn();
+jest.unstable_mockModule('../warp-client.js', () => ({
+    warpEnabled: () => process.env.WARP_ENABLED === 'true',
+    switchToWarp
+}));
+
 jest.unstable_mockModule('axios', () => ({
     default: {
         get: jest.fn(async () => ({
@@ -11,80 +17,133 @@ jest.unstable_mockModule('axios', () => ({
     }
 }));
 
-jest.unstable_mockModule('../warp-client.js', () => ({
-    warpEnabled: jest.fn(() => false),
-    switchToWarp: jest.fn(async () => ({ changed: false, reason: 'mock' }))
-}));
-
-jest.unstable_mockModule('@opencode-ai/sdk', () => {
+jest.unstable_mockModule('@opencode/client', () => {
+    const defaultSessionId = 'test-session-id';
     const client = {
-        config: {
-            providers: jest.fn(async () => ({
-                data: {
-                    providers: [
-                        {
-                            id: 'opencode',
-                            models: {
-                                'big-pickle': { id: 'big-pickle' }
-                            }
-                        }
-                    ]
-                }
-            })),
-            update: jest.fn(async () => ({}))
+        model: {
+            list: jest.fn(async () => ({
+                location: { directory: '/home/node/project' },
+                data: [
+                    {
+                        id: 'big-pickle',
+                        modelID: 'big-pickle',
+                        providerID: 'opencode',
+                        name: 'Big Pickle',
+                        time: { released: 1704067200000 },
+                        enabled: true,
+                        status: 'active'
+                    }
+                ]
+            }))
         },
         session: {
-            abort: jest.fn(async () => ({})),
-            create: jest.fn(async () => ({
-                data: { id: 'test-session-id' }
-            })),
-            prompt: jest.fn(async (args) => {
-                const promptText = args.body.prompt || '';
-                const parts = [{ type: 'text', text: 'Simulated response' }];
-
-                if (promptText.includes('reasoning')) {
-                    parts.unshift({ type: 'reasoning', text: 'Thinking process...' });
-                }
-
+            create: jest.fn(async () => ({ id: defaultSessionId })),
+            switchModel: jest.fn(async () => undefined),
+            interrupt: jest.fn(async () => ({ interrupted: true })),
+            prompt: jest.fn(async (input) => {
+                lastPromptText = input?.text || '';
                 return {
-                    data: { parts }
+                    id: 'msg_user_1',
+                    sessionID: input?.sessionID || defaultSessionId,
+                    type: 'user'
                 };
             })
         },
+        experimental: {
+            session: {
+                instructions: {
+                    entry: {
+                        put: jest.fn(async () => undefined),
+                        remove: jest.fn(async () => undefined)
+                    }
+                }
+            }
+        },
         event: {
-            subscribe: jest.fn(async () => {
-                const sessionId = 'test-session-id';
-                const mockEvents = [
-                    { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: 'Thinking...' } },
-                    { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: sessionId }, delta: 'Simulated' } },
-                    { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: sessionId }, delta: ' response' } },
-                    { type: 'message.updated', properties: { info: { sessionID: sessionId, finish: 'stop' } } }
-                ];
+            subscribe: jest.fn((options) => (async function* () {
+                yield { type: 'server.connected', data: { stream: 'test-stream' } };
+                await new Promise((resolve) => setImmediate(resolve));
+                if (options?.signal?.aborted) return;
 
-                return {
-                    stream: (async function* () {
-                        yield { type: 'server.connected', properties: {} };
-                        for (const event of mockEvents) {
-                            yield event;
+                const includeReasoning = lastPromptText.includes('reasoning');
+                if (includeReasoning) {
+                    yield {
+                        type: 'session.reasoning.delta',
+                        data: {
+                            sessionID: defaultSessionId,
+                            assistantMessageID: 'msg_assistant_1',
+                            ordinal: 0,
+                            delta: 'Thinking process...'
                         }
-                    })()
+                    };
+                }
+
+                yield {
+                    type: 'session.text.delta',
+                    data: {
+                        sessionID: defaultSessionId,
+                        assistantMessageID: 'msg_assistant_1',
+                        ordinal: 0,
+                        delta: 'Simulated'
+                    }
                 };
-            })
+                yield {
+                    type: 'session.text.delta',
+                    data: {
+                        sessionID: defaultSessionId,
+                        assistantMessageID: 'msg_assistant_1',
+                        ordinal: 0,
+                        delta: ' response'
+                    }
+                };
+                yield {
+                    type: 'session.step.ended',
+                    data: {
+                        sessionID: defaultSessionId,
+                        assistantMessageID: 'msg_assistant_1',
+                        finish: 'stop',
+                        cost: 0,
+                        tokens: {
+                            input: 10,
+                            output: 8,
+                            reasoning: includeReasoning ? 5 : 0,
+                            cache: { read: 0, write: 0 }
+                        }
+                    }
+                };
+                yield {
+                    type: 'session.execution.succeeded',
+                    data: { sessionID: defaultSessionId }
+                };
+            })())
         }
     };
-    return { createOpencodeClient: jest.fn(() => client) };
+
+    return { OpenCode: { make: jest.fn(() => client) } };
 });
 
-
 const { default: app } = await import('../app.js');
-const { createOpencodeClient } = await import('@opencode-ai/sdk');
+const { OpenCode } = await import('@opencode/client');
 const { createSession } = await import('../upstream.js');
 
 describe('Proxy OpenAI API', () => {
     const originalEnv = process.env;
+    let client;
 
     beforeEach(() => {
         process.env = { ...originalEnv, OPENCODE_SERVER_PASSWORD: 'test-password' };
+        delete process.env.OPENCODE_PASSWORD;
+        lastPromptText = '';
+        client = OpenCode.make();
+        client.model.list.mockClear();
+        client.session.create.mockClear();
+        client.session.switchModel.mockClear();
+        client.session.interrupt.mockClear();
+        client.session.prompt.mockClear();
+        client.experimental.session.instructions.entry.put.mockClear();
+        client.experimental.session.instructions.entry.remove.mockClear();
+        client.event.subscribe.mockClear();
+        OpenCode.make.mockClear();
     });
 
     afterAll(() => {
@@ -92,27 +151,89 @@ describe('Proxy OpenAI API', () => {
     });
 
     test('GET /health should return status ok without auth', async () => {
+        // When
         const res = await request(app).get('/health');
+
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body).toEqual({ status: 'ok', proxy: true });
     });
 
     test('should fail without authentication on v1 endpoints', async () => {
+        // When
         const res = await request(app).get('/v1/models');
+
+        // Then
         expect(res.statusCode).toEqual(401);
     });
 
+    test('should accept OPENCODE_PASSWORD when OPENCODE_SERVER_PASSWORD is unset', async () => {
+        // Given
+        delete process.env.OPENCODE_SERVER_PASSWORD;
+        process.env.OPENCODE_PASSWORD = 'v2-password';
+
+        // When
+        const res = await request(app)
+            .get('/v1/models')
+            .set('Authorization', 'Bearer v2-password');
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(OpenCode.make).toHaveBeenCalledWith(expect.objectContaining({
+            headers: expect.objectContaining({
+                Authorization: 'Basic ' + Buffer.from('opencode:v2-password').toString('base64')
+            })
+        }));
+    });
+
+    test('should prefer OPENCODE_PASSWORD when both password variables are set', async () => {
+        // Given
+        process.env.OPENCODE_SERVER_PASSWORD = 'server-password';
+        process.env.OPENCODE_PASSWORD = 'other-password';
+
+        // When
+        const res = await request(app)
+            .get('/v1/models')
+            .set('Authorization', 'Bearer other-password');
+        const legacy = await request(app)
+            .get('/v1/models')
+            .set('Authorization', 'Bearer server-password');
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(legacy.statusCode).toEqual(401);
+    });
+
     test('GET /v1/models should return OpenAI-compatible model list', async () => {
+        // When
         const res = await request(app)
             .get('/v1/models')
             .set('Authorization', 'Bearer test-password');
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.object).toEqual('list');
-        expect(res.body.data[0].id).toEqual('opencode/big-pickle');
+        expect(res.body.data[0]).toEqual({
+            id: 'opencode/big-pickle',
+            name: 'Big Pickle',
+            object: 'model',
+            created: 1704067200,
+            owned_by: 'opencode'
+        });
+        expect(client.model.list).toHaveBeenCalledTimes(1);
+    });
+
+    test('GET /v1/models waits for the initial v2 catalog to populate', async () => {
+        client.model.list.mockResolvedValueOnce({ data: [] });
+
+        const res = await request(app).get('/v1/models').set('Authorization', 'Bearer test-password');
+
+        expect(res.body.data[0].id).toBe('opencode/big-pickle');
+        expect(client.model.list).toHaveBeenCalledTimes(2);
     });
 
     test('POST /v1/chat/completions should return chat completion', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -121,12 +242,57 @@ describe('Proxy OpenAI API', () => {
                 messages: [{ role: 'user', content: 'Hello' }]
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.object).toEqual('chat.completion');
         expect(res.body.choices[0].message.content).toEqual('Simulated response');
+        expect(client.session.create).toHaveBeenCalledWith({
+            model: { providerID: 'opencode', id: 'big-pickle' }
+        }, { signal: expect.any(AbortSignal) });
+    });
+
+    test('POST /v1/chat/completions should preserve multi-slash model IDs', async () => {
+        // When
+        const res = await request(app)
+            .post('/v1/chat/completions')
+            .set('Authorization', 'Bearer test-password')
+            .send({
+                model: 'openrouter/meta/muse-ember-1.1:free',
+                messages: [{ role: 'user', content: 'Hello' }]
+            });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(client.session.create).toHaveBeenCalledWith({
+            model: { providerID: 'openrouter', id: 'meta/muse-ember-1.1:free' }
+        }, { signal: expect.any(AbortSignal) });
+        expect(res.body.model).toEqual('openrouter/meta/muse-ember-1.1:free');
+    });
+
+    test('POST /v1/chat/completions should register system prompt via instructions entry', async () => {
+        // When
+        const res = await request(app)
+            .post('/v1/chat/completions')
+            .set('Authorization', 'Bearer test-password')
+            .send({
+                model: 'opencode/big-pickle',
+                messages: [
+                    { role: 'system', content: 'Be concise.' },
+                    { role: 'user', content: 'Hello' }
+                ]
+            });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenCalledWith({
+            sessionID: 'test-session-id',
+            key: 'system',
+            value: 'Be concise.'
+        }, { signal: expect.any(AbortSignal) });
     });
 
     test('POST /v1/chat/completions should support streaming with <think> tags', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -136,6 +302,7 @@ describe('Proxy OpenAI API', () => {
                 stream: true
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.header['content-type']).toContain('text/event-stream');
         expect(res.text).toContain('data: {"id"');
@@ -144,6 +311,7 @@ describe('Proxy OpenAI API', () => {
     });
 
     test('POST /v1/chat/completions should support streaming with inline reasoning', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -153,6 +321,7 @@ describe('Proxy OpenAI API', () => {
                 stream: true
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.header['content-type']).toContain('text/event-stream');
         expect(res.text).toContain('<think>');
@@ -160,125 +329,146 @@ describe('Proxy OpenAI API', () => {
         expect(res.text).toContain('data: [DONE]');
     });
 
-    test('POST /v1/chat/completions streams current delta and snapshot events without duplicates', async () => {
-        const client = createOpencodeClient();
+    test('POST /v1/chat/completions streams v2 tool progress inside think tags', async () => {
+        // Given
         const sessionId = 'test-session-id';
-        const part = { id: 'text-part', messageID: 'assistant-message', sessionID: sessionId, type: 'text', text: '' };
-        client.event.subscribe.mockImplementationOnce(async () => ({
-            stream: (async function* () {
-                yield { type: 'server.connected', properties: {} };
-                yield { type: 'message.part.updated', properties: { part } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: part.id, field: 'text', delta: 'Hello' } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: part.id, field: 'text', delta: ' world' } };
-                yield { type: 'message.part.updated', properties: { part: { ...part, text: 'Hello world' } } };
-                yield { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: sessionId, role: 'assistant', finish: 'stop' } } };
-            })()
-        }));
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.tool.input.started', data: { sessionID: sessionId, id: 'call-1', name: 'bash' } };
+            yield { type: 'session.tool.called', data: { sessionID: sessionId, id: 'call-1', input: { command: 'secret-command' } } };
+            yield { type: 'session.tool.success', data: { sessionID: sessionId, id: 'call-1', content: [{ text: 'secret-output' }] } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Done' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 1, reasoning: 0 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
 
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
             .send({ model: 'opencode/big-pickle', messages: [{ role: 'user', content: 'Hello' }], stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(200);
-        expect(res.text).toContain('Hello');
-        expect(res.text).toContain(' world');
-        expect(res.text).not.toContain('Hello worldHello world');
-        expect(res.text).toContain('data: [DONE]');
-        expect(res.text).toMatch(/"completion_tokens":[1-9]/);
-    });
-
-    test('POST /v1/responses streams reasoning and tool status inside think tags', async () => {
-        const client = createOpencodeClient();
-        const sessionId = 'test-session-id';
-        const reasoning = { id: 'reasoning-part', messageID: 'assistant-message', sessionID: sessionId, type: 'reasoning', text: '' };
-        const text = { id: 'text-part', messageID: 'assistant-message', sessionID: sessionId, type: 'text', text: '' };
-        const tool = {
-            id: 'tool-part',
-            messageID: 'assistant-message',
-            sessionID: sessionId,
-            type: 'tool',
-            tool: 'bash',
-            state: { status: 'running', input: { command: 'secret-command' }, time: { start: 1 } }
-        };
-        client.event.subscribe.mockImplementationOnce(async () => ({
-            stream: (async function* () {
-                yield { type: 'server.connected', properties: {} };
-                yield { type: 'message.part.updated', properties: { part: reasoning } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: reasoning.id, field: 'text', delta: 'Thinking' } };
-                yield { type: 'message.part.updated', properties: { part: tool } };
-                yield { type: 'message.part.updated', properties: { part: { ...tool, state: { status: 'completed', input: {}, title: 'npm test', output: 'secret-output', metadata: {}, time: { start: 1, end: 2 } } } } };
-                yield { type: 'message.part.updated', properties: { part: text } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: text.id, field: 'text', delta: 'Final answer' } };
-                yield { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: sessionId, role: 'assistant', finish: 'stop' } } };
-            })()
-        }));
-
-        const res = await request(app)
-            .post('/v1/responses')
-            .set('Authorization', 'Bearer test-password')
-            .send({ model: 'opencode/big-pickle', input: 'Hello', stream: true });
-
-        expect(res.statusCode).toEqual(200);
-        expect(res.text).toContain('<think>');
-        expect(res.text).toContain('Thinking');
+        expect(res.text).toContain('[tool: bash] pending');
         expect(res.text).toContain('[tool: bash] running');
-        expect(res.text).toContain('[tool: bash] completed: npm test');
+        expect(res.text).toContain('[tool: bash] completed');
         expect(res.text).toContain('</think>');
-        expect(res.text).toContain('Final answer');
+        expect(res.text).toContain('Done');
         expect(res.text).not.toContain('secret-command');
         expect(res.text).not.toContain('secret-output');
-        expect(res.text).toContain('data: [DONE]');
     });
 
-    test('POST /v1/responses preserves delta order in the final aggregated text', async () => {
-        const client = createOpencodeClient();
+    test('POST /v1/responses preserves text and tool order in the final aggregated text', async () => {
+        // Given
         const sessionId = 'test-session-id';
-        const text = { id: 'ordered-text', messageID: 'assistant-message', sessionID: sessionId, type: 'text', text: '' };
-        const tool = {
-            id: 'ordered-tool',
-            messageID: 'assistant-message',
-            sessionID: sessionId,
-            type: 'tool',
-            tool: 'bash',
-            state: { status: 'running', input: {}, time: { start: 1 } }
-        };
-        client.event.subscribe.mockImplementationOnce(async () => ({
-            stream: (async function* () {
-                yield { type: 'server.connected', properties: {} };
-                yield { type: 'message.part.updated', properties: { part: text } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: text.id, field: 'text', delta: 'Before' } };
-                yield { type: 'message.part.updated', properties: { part: tool } };
-                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: text.id, field: 'text', delta: 'After' } };
-                yield { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: sessionId, role: 'assistant', finish: 'stop' } } };
-            })()
-        }));
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Before' } };
+            yield { type: 'session.tool.called', data: { sessionID: sessionId, id: 'call-1', name: 'bash', input: {} } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'After' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 2, reasoning: 0 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
 
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
             .send({ model: 'opencode/big-pickle', input: 'Hello', stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         const completedLine = res.text.split('\n').find((line) => line.includes('"type":"response.completed"'));
         const completed = JSON.parse(completedLine.slice('data: '.length));
         const finalText = completed.response.output[0].content[0].text;
         const before = finalText.indexOf('Before');
-        const toolIndex = finalText.indexOf('[tool: bash]');
+        const tool = finalText.indexOf('[tool: bash]');
         const after = finalText.indexOf('After');
         expect(before).toBeGreaterThanOrEqual(0);
-        expect(toolIndex).toBeGreaterThan(before);
-        expect(after).toBeGreaterThan(toolIndex);
+        expect(tool).toBeGreaterThan(before);
+        expect(after).toBeGreaterThan(tool);
+        const deltas = res.text.split('\n')
+            .filter((line) => line.includes('"type":"response.output_text.delta"'))
+            .map((line) => JSON.parse(line.slice('data: '.length)).delta)
+            .join('');
+        expect(finalText).toBe(deltas);
+        const itemDoneLine = res.text.split('\n').find((line) => line.includes('"type":"response.output_item.done"'));
+        const itemDone = JSON.parse(itemDoneLine.slice('data: '.length));
+        expect(itemDone.item.content[0].text).toBe(deltas);
     });
 
-    test('POST /v1/chat/completions should support multimodal content (images)', async () => {
+    test('POST /v1/chat/completions emits final text and reasoning snapshots without deltas or duplication', async () => {
+        // Given
+        const sessionId = 'test-session-id';
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.reasoning.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Final thought' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Par' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 3, reasoning: 1 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+
+        // When
+        const res = await request(app)
+            .post('/v1/chat/completions')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', messages: [{ role: 'user', content: 'Hello' }], stream: true });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(res.text).toContain('Final thought');
+        expect(res.text).toContain('Par');
+        expect(res.text).toContain('tial answer');
+        expect(res.text).not.toContain('Partial answerPartial answer');
+        expect(res.text).toContain('data: [DONE]');
+    });
+
+    test('POST /v1/responses emits final text and reasoning snapshots without deltas or duplication', async () => {
+        // Given
+        const sessionId = 'test-session-id';
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.reasoning.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Final thought' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Par' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 3, reasoning: 1 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+
+        // When
+        const res = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Hello', stream: true });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        const completedLine = res.text.split('\n').find((line) => line.includes('"type":"response.completed"'));
+        const completed = JSON.parse(completedLine.slice('data: '.length));
+        const finalText = completed.response.output[0].content[0].text;
+        expect(finalText).toContain('Final thought');
+        expect(finalText).toContain('Partial answer');
+        expect(finalText).not.toContain('Partial answerPartial answer');
+        const deltas = res.text.split('\n')
+            .filter((line) => line.includes('"type":"response.output_text.delta"'))
+            .map((line) => JSON.parse(line.slice('data: '.length)).delta)
+            .join('');
+        expect(finalText).toBe(deltas);
+    });
+
+    test('POST /v1/chat/completions should support multimodal content (images) via v2 files', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
             .send({
                 model: 'opencode/big-pickle',
-                messages: [{ 
-                    role: 'user', 
+                messages: [{
+                    role: 'user',
                     content: [
                         { type: 'text', text: 'What is in this image?' },
                         { type: 'image_url', image_url: { url: 'https://example.com/image.png' } }
@@ -286,28 +476,31 @@ describe('Proxy OpenAI API', () => {
                 }]
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.choices[0].message.content).toEqual('Simulated response');
+        expect(client.session.prompt).toHaveBeenCalledWith(expect.objectContaining({
+            sessionID: 'test-session-id',
+            files: [{ uri: expect.stringMatching(/^data:image\/png;base64,/), name: 'image' }]
+        }), { signal: expect.any(AbortSignal) });
     });
 
     test('POST /v1/chat/completions should not generate empty think tags when reasoning has no content (issue #1)', async () => {
-        const client = createOpencodeClient();
+        // Given
         const sessionId = 'test-session-id';
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: { stream: 'test-stream' } };
+            yield { type: 'session.reasoning.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'The user is asking' } };
+            yield { type: 'session.reasoning.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: ' a simple math question' } };
+            yield { type: 'session.reasoning.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: '. The answer is 2.' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: '1+1' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: ' = 2' } };
+            yield { type: 'session.reasoning.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 1, delta: null } };
+            yield { type: 'session.reasoning.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 1, delta: undefined } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
 
-        client.event.subscribe.mockImplementationOnce(async () => ({
-            stream: (async function* () {
-                yield { type: 'server.connected', properties: {} };
-                yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: 'The user is asking' } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: ' a simple math question' } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: '. The answer is 2.' } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: sessionId }, delta: '1+1' } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: sessionId }, delta: ' = 2' } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: null } };
-                yield { type: 'message.part.updated', properties: { part: { type: 'reasoning', sessionID: sessionId }, delta: undefined } };
-                yield { type: 'message.updated', properties: { info: { sessionID: sessionId, finish: 'stop' } } };
-            })()
-        }));
-
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -317,16 +510,16 @@ describe('Proxy OpenAI API', () => {
                 stream: true
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
-
         const thinkOpenCount = (res.text.match(/<think>/g) || []).length;
         const thinkCloseCount = (res.text.match(/<\/think>/g) || []).length;
         expect(thinkOpenCount).toEqual(1);
         expect(thinkCloseCount).toEqual(1);
     });
 
-
     test('POST /v1/chat/completions should return reasoning tokens when available (non-streaming)', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -335,29 +528,39 @@ describe('Proxy OpenAI API', () => {
                 messages: [{ role: 'user', content: 'Test with reasoning' }]
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.choices[0].message.content).toContain('<think>\nThinking process...\n</think>\n\nSimulated response');
         expect(res.body.usage.completion_tokens_details.reasoning_tokens).toBeGreaterThan(0);
         expect(res.body.choices[0].message.reasoning_content).toBeUndefined();
     });
 
-    test('POST /v1/responses should return response format in non-streaming', async () => {
+    test('POST /v1/responses should return response format in non-streaming and pass instructions', async () => {
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
             .send({
                 model: 'opencode/big-pickle',
+                instructions: 'Respond in JSON.',
                 input: 'Hello'
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.object).toEqual('response');
         expect(res.body.status).toEqual('completed');
         expect(res.body.output[0].type).toEqual('message');
         expect(res.body.output[0].content[0].type).toEqual('output_text');
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenCalledWith({
+            sessionID: 'test-session-id',
+            key: 'system',
+            value: 'Respond in JSON.'
+        }, { signal: expect.any(AbortSignal) });
     });
 
     test('POST /v1/responses should support streaming in responses format', async () => {
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
@@ -367,6 +570,7 @@ describe('Proxy OpenAI API', () => {
                 stream: true
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.header['content-type']).toContain('text/event-stream');
         expect(res.text).toContain('"type":"response.created"');
@@ -375,7 +579,8 @@ describe('Proxy OpenAI API', () => {
         expect(res.text).toContain('data: [DONE]');
     });
 
-    test('POST /v1/responses should support previous_response_id', async () => {
+    test('POST /v1/responses should support previous_response_id using session.switchModel', async () => {
+        // Given
         const first = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
@@ -386,20 +591,296 @@ describe('Proxy OpenAI API', () => {
 
         expect(first.statusCode).toEqual(200);
         expect(first.body.id).toBeDefined();
+        client.session.create.mockClear();
 
+        // When
         const second = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
             .send({
                 previous_response_id: first.body.id,
+                model: 'openrouter/meta/muse-ember-1.1:free',
                 input: 'Follow-up'
             });
 
+        // Then
         expect(second.statusCode).toEqual(200);
         expect(second.body.object).toEqual('response');
+        expect(client.session.create).not.toHaveBeenCalled();
+        expect(client.session.switchModel).toHaveBeenCalledWith({
+            sessionID: 'test-session-id',
+            model: { providerID: 'openrouter', id: 'meta/muse-ember-1.1:free' }
+        }, { signal: expect.any(AbortSignal) });
+    });
+
+    test('POST /v1/responses serializes parallel continuations of the same session', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const releaseFirst = Promise.withResolvers();
+        const order = [];
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                order.push('first-start');
+                yield { type: 'server.connected', data: {} };
+                await releaseFirst.promise;
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'First result' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                order.push('second-start');
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Second result' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        let secondSettled = false;
+        const first = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'First continuation' })
+            .then((res) => {
+                order.push('first-end');
+                return res;
+            });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const second = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'Second continuation' })
+            .then((res) => {
+                secondSettled = true;
+                order.push('second-end');
+                return res;
+            });
+
+        // When
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(secondSettled).toBe(false);
+        order.push('release');
+        releaseFirst.resolve();
+        const [firstResult, secondResult] = await Promise.all([first, second]);
+
+        // Then
+        expect(firstResult.body.output_text).toContain('First result');
+        expect(firstResult.body.output_text).not.toContain('Second result');
+        expect(secondResult.body.output_text).toContain('Second result');
+        expect(secondResult.body.output_text).not.toContain('First result');
+        expect(order).toEqual(['first-start', 'release', 'second-start', 'first-end', 'second-end']);
+    });
+
+    test('POST /v1/responses keeps the queue after a waiting continuation is cancelled', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const releaseA = Promise.withResolvers();
+        const order = [];
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                order.push('a-start');
+                yield { type: 'server.connected', data: {} };
+                await releaseA.promise;
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'A-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                order.push('c-start');
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'C-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        const a = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const bCall = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'B continuation' });
+        const b = bCall.then(
+            (res) => ({ res }),
+            (error) => ({ error })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        // When
+        bCall.abort();
+        await b;
+        await new Promise((resolve) => bCall.app.close(resolve));
+        const c = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'C continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(order).not.toContain('c-start');
+        order.push('release-a');
+        releaseA.resolve();
+        const [aResult, cResult] = await Promise.all([a, c]);
+
+        // Then
+        expect(aResult.body.output_text).toContain('A-OUT');
+        expect(cResult.body.output_text).toContain('C-OUT');
+        expect(cResult.body.output_text).not.toContain('A-OUT');
+        expect(order).toEqual(['a-start', 'release-a', 'c-start']);
+    });
+
+    test('POST /v1/responses waits for a slow interrupt before releasing the next continuation', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const order = [];
+        client.session.interrupt.mockImplementationOnce(async () => {
+            order.push('interrupt-start');
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            order.push('interrupt-end');
+            return { interrupted: true };
+        });
+        const limited = {
+            type: 'session.retry.scheduled',
+            data: { sessionID: sessionId, assistantMessageID: 'm1', attempt: 1, error: { status: 429, message: 'Rate limited', retryAfterMs: 1000 } }
+        };
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                yield { type: 'server.connected', data: {} };
+                yield limited;
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'B-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        const a = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        client.session.prompt.mockImplementationOnce(async (input) => {
+            order.push('b-prompt');
+            return { id: 'msg_user_b', sessionID: input.sessionID, type: 'user' };
+        });
+
+        // When
+        const b = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'B continuation' })
+            .then((res) => res);
+        expect((await a).statusCode).toEqual(429);
+        const bResult = await b;
+
+        // Then
+        expect(bResult.statusCode).toEqual(200);
+        expect(bResult.body.output_text).toContain('B-OUT');
+        expect(order).toEqual(['interrupt-start', 'interrupt-end', 'b-prompt']);
+    });
+
+    test.each(['reject', 'false'])('POST /v1/responses rejects reuse when interruption is not confirmed (%s)', async (outcome) => {
+        // Given
+        const sessionId = `interrupt-${outcome}-session`;
+        client.session.create.mockResolvedValueOnce({ id: sessionId });
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Base answer' } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        if (outcome === 'reject') {
+            client.session.interrupt.mockImplementationOnce(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                throw new Error('Interrupt timed out');
+            });
+        } else {
+            client.session.interrupt.mockImplementationOnce(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                return { interrupted: false };
+            });
+        }
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield {
+                type: 'session.retry.scheduled',
+                data: { sessionID: sessionId, assistantMessageID: 'm1', attempt: 1, error: { status: 429, message: 'Rate limited', retryAfterMs: 1000 } }
+            };
+        })());
+        const first = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const promptCalls = client.session.prompt.mock.calls.length;
+        const subscriptions = client.event.subscribe.mock.calls.length;
+        const modelCalls = client.session.switchModel.mock.calls.length;
+        const putCalls = client.experimental.session.instructions.entry.put.mock.calls.length;
+        const removeCalls = client.experimental.session.instructions.entry.remove.mock.calls.length;
+
+        // When
+        const res = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'Unsafe continuation' });
+
+        // Then
+        expect((await first).statusCode).toEqual(429);
+        expect(res.statusCode).toEqual(502);
+        expect(res.body.error.message).toContain('interruption was not confirmed');
+        expect(client.session.prompt).toHaveBeenCalledTimes(promptCalls);
+        expect(client.event.subscribe).toHaveBeenCalledTimes(subscriptions);
+        expect(client.session.switchModel).toHaveBeenCalledTimes(modelCalls);
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenCalledTimes(putCalls);
+        expect(client.experimental.session.instructions.entry.remove).toHaveBeenCalledTimes(removeCalls);
+    });
+
+    test('POST /v1/responses replaces instructions per continuation and clears them when omitted', async () => {
+        // Given
+        const first = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'First', instructions: 'Old instructions' });
+        expect(first.statusCode).toEqual(200);
+
+        // When
+        const second = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: first.body.id, input: 'Second without instructions' });
+
+        // Then
+        expect(second.statusCode).toEqual(200);
+        expect(client.experimental.session.instructions.entry.remove).toHaveBeenCalledWith({
+            sessionID: 'test-session-id', key: 'system'
+        }, { signal: expect.any(AbortSignal) });
+
+        // When
+        const third = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: second.body.id, input: 'Third', instructions: 'New instructions' });
+
+        // Then
+        expect(third.statusCode).toEqual(200);
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenLastCalledWith({
+            sessionID: 'test-session-id', key: 'system', value: 'New instructions'
+        }, { signal: expect.any(AbortSignal) });
     });
 
     test('POST /v1/responses should reject invalid previous_response_id', async () => {
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
@@ -408,11 +889,13 @@ describe('Proxy OpenAI API', () => {
                 input: 'test'
             });
 
+        // Then
         expect(res.statusCode).toEqual(400);
         expect(res.body.error.message).toContain('previous_response_id');
     });
 
     test('POST /v1/responses should ignore tools and return warning in metadata', async () => {
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
@@ -422,11 +905,13 @@ describe('Proxy OpenAI API', () => {
                 tools: [{ type: 'function', function: { name: 'weather' } }]
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.metadata.tools_support).toContain('ignored');
     });
 
     test('POST /v1/responses should not reject if tools is empty or tool_choice is none', async () => {
+        // When
         const res = await request(app)
             .post('/v1/responses')
             .set('Authorization', 'Bearer test-password')
@@ -437,10 +922,12 @@ describe('Proxy OpenAI API', () => {
                 tool_choice: 'none'
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
     });
 
     test('POST /v1/chat/completions should ignore tools and return warning in metadata', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -450,11 +937,13 @@ describe('Proxy OpenAI API', () => {
                 tools: [{ type: 'function', function: { name: 'weather' } }]
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.body.metadata.tools_support).toContain('ignored');
     });
 
     test('POST /v1/chat/completions should not reject if tools is empty or tool_choice is none', async () => {
+        // When
         const res = await request(app)
             .post('/v1/chat/completions')
             .set('Authorization', 'Bearer test-password')
@@ -465,35 +954,41 @@ describe('Proxy OpenAI API', () => {
                 tool_choice: 'none'
             });
 
+        // Then
         expect(res.statusCode).toEqual(200);
     });
 });
 
-describe('Upstream failures (rate limits)', () => {
+describe('Upstream failures (rate limits and v2 events)', () => {
     const originalEnv = process.env;
     const SID = 'test-session-id';
     let client;
-    let warp;
 
-    const connected = { type: 'server.connected', properties: {} };
-    // `then` runs after the listed events, to model a stream that stays open or is slow.
-    const subscription = (events, then) => async () => ({
-        stream: (async function* () {
-            yield connected;
-            for (const event of events) yield event;
-            if (then) yield* then();
-        })()
-    });
+    const connected = { type: 'server.connected', data: { stream: 'test-stream' } };
+    const subscription = (events, then) => (options) => (async function* () {
+        yield connected;
+        for (const event of events) {
+            if (options?.signal?.aborted) return;
+            yield event;
+        }
+        if (then && !options?.signal?.aborted) {
+            yield* then(options?.signal);
+        }
+    })();
     const never = () => new Promise(() => {});
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const apiError = (data) => ({
-        type: 'session.error',
-        properties: { sessionID: SID, error: { name: 'APIError', data } }
+    const executionFailed = (error) => ({
+        type: 'session.execution.failed',
+        data: { sessionID: SID, error }
     });
-    const fetchFailure = (code) => new TypeError('fetch failed', {
-        cause: Object.assign(new Error('Upstream connection failed'), { code })
+    const retryScheduled = ({ attempt = 1, at, error }) => ({
+        type: 'session.retry.scheduled',
+        data: { sessionID: SID, assistantMessageID: 'm1', attempt, at, error }
     });
-    // Runs timers of exactly `from` ms after `to` ms instead.
+    const retryStatus = (message, next, attempt = 1) => ({
+        type: 'session.status',
+        data: { sessionID: SID, status: { type: 'retry', attempt, message, next } }
+    });
     const shorten = (name, from, to) => {
         const real = global[name];
         return jest.spyOn(global, name).mockImplementation((fn, ms, ...args) => real(fn, ms === from ? to : ms, ...args));
@@ -502,13 +997,9 @@ describe('Upstream failures (rate limits)', () => {
         ['/v1/chat/completions', { messages: [{ role: 'user', content: 'Hello' }] }],
         ['/v1/responses', { input: 'Hello' }]
     ];
-    const retryStatus = (message, next) => ({
-        type: 'session.status',
-        properties: { sessionID: SID, status: { type: 'retry', attempt: 1, message, next } }
-    });
     const goodEvents = [
-        { type: 'message.part.updated', properties: { part: { type: 'text', sessionID: SID }, delta: 'Recovered' } },
-        { type: 'message.updated', properties: { info: { sessionID: SID, finish: 'stop' } } }
+        { type: 'session.text.delta', data: { sessionID: SID, assistantMessageID: 'm1', ordinal: 0, delta: 'Recovered' } },
+        { type: 'session.execution.succeeded', data: { sessionID: SID } }
     ];
     const post = (path, body) => request(app).post(path).set('Authorization', 'Bearer test-password').send(body);
     const chat = (extra = {}) => post('/v1/chat/completions', {
@@ -517,149 +1008,240 @@ describe('Upstream failures (rate limits)', () => {
         ...extra
     });
 
-    beforeAll(async () => {
-        warp = await import('../warp-client.js');
-    });
-
     beforeEach(() => {
         process.env = { ...originalEnv, OPENCODE_SERVER_PASSWORD: 'test-password' };
-        client = createOpencodeClient();
+        delete process.env.OPENCODE_PASSWORD;
+        lastPromptText = '';
+        client = OpenCode.make();
+        client.session.interrupt.mockClear();
         client.session.prompt.mockClear();
-        client.session.abort.mockClear();
-        client.session.create.mockClear();
         client.event.subscribe.mockClear();
-        warp.warpEnabled.mockReset().mockReturnValue(false);
-        warp.switchToWarp.mockReset().mockResolvedValue({ changed: false, reason: 'mock' });
+        delete process.env.WARP_ENABLED;
     });
 
     afterAll(() => {
         process.env = originalEnv;
     });
 
-    test('createSession aborts an ID completed as the client disconnects', async () => {
+    test('createSession interrupts a v2 session completed as the client disconnects', async () => {
+        // Given
         const controller = new AbortController();
         const fakeClient = {
             session: {
-                create: jest.fn(async () => ({ data: { id: 'late-session-id' } })),
-                abort: jest.fn(async () => ({}))
+                create: jest.fn(async () => ({ id: 'late-v2-session' })),
+                interrupt: jest.fn(async () => ({ interrupted: true }))
             }
         };
-        const pending = createSession(fakeClient, controller.signal);
+        const pending = createSession(fakeClient, undefined, controller.signal);
         Promise.resolve().then(() => controller.abort());
 
+        // When
         await expect(pending).rejects.toMatchObject({ kind: 'client_disconnect' });
         await new Promise((resolve) => setImmediate(resolve));
 
-        expect(fakeClient.session.abort).toHaveBeenCalledWith(expect.objectContaining({
-            path: { id: 'late-session-id' }
-        }));
+        // Then
+        expect(fakeClient.session.interrupt).toHaveBeenCalledTimes(1);
+        expect(fakeClient.session.interrupt).toHaveBeenCalledWith(
+            { sessionID: 'late-v2-session' },
+            { signal: expect.any(AbortSignal) }
+        );
     });
 
     test('OpenCode free-tier limit message is treated as a rate limit', async () => {
+        // Given
         client.event.subscribe.mockImplementationOnce(subscription([
             retryStatus('Free usage exceeded, subscribe to Go https://opencode.ai/go', Date.now() + 3_600_000)
         ]));
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(429);
         expect(res.body.error.code).toEqual('rate_limit_exceeded');
     });
 
     test('an unrecognised message with a very long retry wait fails instead of hanging', async () => {
+        // Given
         client.event.subscribe.mockImplementationOnce(
             subscription([retryStatus('Something new', Date.now() + 3_600_000)])
         );
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(502);
-        expect(client.session.abort).toHaveBeenCalled();
+        expect(client.session.interrupt).toHaveBeenCalled();
     });
 
-    test('streaming chat returns a real 429 with Retry-After instead of hanging', async () => {
+    test('streaming chat returns a real 429 with Retry-After and interrupts session', async () => {
+        // Given
         client.event.subscribe.mockImplementationOnce(
             subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
         );
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(429);
         expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(29);
         expect(res.body.error.type).toEqual('rate_limit_error');
-        expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+        expect(client.session.interrupt).toHaveBeenCalledWith(
+            { sessionID: SID },
+            expect.objectContaining({ signal: expect.any(AbortSignal) })
+        );
+    });
+
+    test('session.retry.scheduled with retryAfterMs returns 429 and exact Retry-After', async () => {
+        // Given
+        client.event.subscribe.mockImplementationOnce(subscription([
+            retryScheduled({
+                attempt: 1,
+                at: Date.now() + 20_000,
+                error: { type: 'provider.rate-limit', message: 'Too many requests', status: 429, retryAfterMs: 12_500 }
+            })
+        ]));
+
+        // When
+        const res = await chat({ stream: true });
+
+        // Then
+        expect(res.statusCode).toEqual(429);
+        expect(res.header['retry-after']).toEqual('13');
+        expect(res.body.error.code).toEqual('rate_limit_exceeded');
+        expect(client.session.interrupt).toHaveBeenCalled();
     });
 
     test('non-streaming chat returns 429 while the prompt call is still blocked on retries', async () => {
+        // Given
         client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
         client.event.subscribe.mockImplementationOnce(
             subscription([retryStatus('Too Many Requests', Date.now() + 5_000)])
         );
 
+        // When
         const res = await chat();
 
+        // Then
         expect(res.statusCode).toEqual(429);
         expect(res.body.error.code).toEqual('rate_limit_exceeded');
-        expect(client.session.abort).toHaveBeenCalled();
+        expect(client.session.interrupt).toHaveBeenCalled();
     });
 
-    test('a session.error with a 429 status code uses the provider retry-after header', async () => {
-        client.event.subscribe.mockImplementationOnce(subscription([{
-            type: 'session.error',
-            properties: {
-                sessionID: SID,
-                error: { name: 'APIError', data: { message: 'Slow down', statusCode: 429, isRetryable: true, responseHeaders: { 'retry-after': '42' } } }
-            }
-        }]));
+    test('session.execution.failed with 429 preserves retryAfterMs as Retry-After header', async () => {
+        // Given
+        client.event.subscribe.mockImplementationOnce(subscription([
+            executionFailed({
+                type: 'provider.free-limit',
+                message: 'Slow down',
+                status: 429,
+                retryAfterMs: 42_000
+            })
+        ]));
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(429);
         expect(res.header['retry-after']).toEqual('42');
         expect(res.body.error.message).toEqual('Slow down');
     });
 
+    test('session.execution.interrupted returns 502 instead of hanging', async () => {
+        // Given
+        client.event.subscribe.mockImplementationOnce(subscription([
+            { type: 'session.execution.interrupted', data: { sessionID: SID, reason: 'shutdown' } }
+        ]));
+
+        // When
+        const res = await chat();
+
+        // Then
+        expect(res.statusCode).toEqual(502);
+        expect(res.body.error.message).toContain('shutdown');
+    });
+
     test('repeated non-rate-limit retries give up with a 502', async () => {
+        // Given
         client.event.subscribe.mockImplementationOnce(subscription(
-            Array.from({ length: 4 }, () => retryStatus('Connection reset', Date.now() + 1_000))
+            Array.from({ length: 4 }, (_, index) => retryScheduled({
+                attempt: index + 1,
+                at: Date.now() + 1_000,
+                error: { type: 'provider.network', message: 'Connection reset' }
+            }))
         ));
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(502);
         expect(res.body.error.type).toEqual('api_error');
     });
 
-    test('a single non-rate-limit retry is tolerated', async () => {
-        client.event.subscribe.mockImplementationOnce(
-            subscription([retryStatus('Connection reset', Date.now() + 1_000), ...goodEvents])
-        );
+    test('same retry attempt emitted by both session.retry.scheduled and session.status is counted once', async () => {
+        // Given
+        const soon = Date.now() + 1_000;
+        client.event.subscribe.mockImplementationOnce(subscription([
+            retryScheduled({ attempt: 1, at: soon, error: { type: 'provider.network', message: 'Connection reset' } }),
+            retryStatus('Connection reset', soon, 1),
+            retryScheduled({ attempt: 2, at: soon, error: { type: 'provider.network', message: 'Connection reset' } }),
+            retryStatus('Connection reset', soon, 2),
+            retryScheduled({ attempt: 3, at: soon, error: { type: 'provider.network', message: 'Connection reset' } }),
+            retryStatus('Connection reset', soon, 3),
+            ...goodEvents
+        ]));
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(res.text).toContain('Recovered');
+    });
+
+    test('a single non-rate-limit retry is tolerated', async () => {
+        // Given
+        client.event.subscribe.mockImplementationOnce(
+            subscription([retryStatus('Connection reset', Date.now() + 1_000, 1), ...goodEvents])
+        );
+
+        // When
+        const res = await chat({ stream: true });
+
+        // Then
         expect(res.statusCode).toEqual(200);
         expect(res.text).toContain('Recovered');
     });
 
     test('/v1/responses streaming returns a real 429', async () => {
+        // Given
         client.event.subscribe.mockImplementationOnce(
             subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
         );
 
+        // When
         const res = await post('/v1/responses', { model: 'opencode/big-pickle', input: 'Hi', stream: true });
 
+        // Then
         expect(res.statusCode).toEqual(429);
         expect(res.body.error.type).toEqual('rate_limit_error');
     });
 
     test('/v1/responses non-streaming returns a real 429', async () => {
+        // Given
         client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
         client.event.subscribe.mockImplementationOnce(
             subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
         );
 
+        // When
         const res = await post('/v1/responses', { model: 'opencode/big-pickle', input: 'Hi' });
 
+        // Then
         expect(res.statusCode).toEqual(429);
     });
 
@@ -667,585 +1249,228 @@ describe('Upstream failures (rate limits)', () => {
         afterEach(() => jest.restoreAllMocks());
 
         test('a successful prompt answers and closes an idle event stream', async () => {
+            // Given
             let signal;
             client.event.subscribe.mockImplementationOnce((options) => {
                 signal = options.signal;
-                return subscription([], async function* () { await never(); })();
+                return subscription(goodEvents, async function* () { await never(); })(options);
             });
 
+            // When
             const res = await post(path, body);
 
+            // Then
             expect(res.statusCode).toEqual(200);
             expect(signal.aborted).toBe(true);
         });
 
         test('the prompt is sent only after the event stream is connected', async () => {
+            // Given
             const order = [];
             client.session.prompt.mockImplementationOnce(() => { order.push('prompt'); return never(); });
-            client.event.subscribe.mockImplementationOnce(async () => ({
-                stream: (async function* () {
-                    await sleep(20);
-                    order.push('connected');
-                    yield connected;
-                    yield retryStatus('Rate Limited', Date.now() + 10_000);
-                })()
-            }));
+            client.event.subscribe.mockImplementationOnce(() => (async function* () {
+                await sleep(20);
+                order.push('connected');
+                yield connected;
+                yield retryStatus('Rate Limited', Date.now() + 10_000);
+            })());
 
+            // When
             const res = await post(path, { ...body, stream: true });
 
+            // Then
             expect(res.statusCode).toEqual(429);
             expect(order).toEqual(['connected', 'prompt']);
         });
 
         test('an event stream that never connects ends in a 502', async () => {
+            // Given
             shorten('setTimeout', 10_000, 20);
-            client.event.subscribe.mockImplementationOnce(async () => ({
-                stream: (async function* () { await never(); })()
-            }));
+            client.event.subscribe.mockImplementationOnce(() => (async function* () { await never(); })());
 
+            // When
             const res = await post(path, { ...body, stream: true });
 
+            // Then
             expect(res.statusCode).toEqual(502);
         });
 
-        test.each([true, false])('a failed prompt call ends the request without an event (stream: %s)', async (stream) => {
-            client.session.prompt.mockImplementationOnce(async () => ({
-                error: { name: 'UnknownError', data: { message: 'boom' } },
-                response: { status: 500 }
-            }));
+        test.each([true, false])('a failed prompt call throwing client error ends the request without an event (stream: %s)', async (stream) => {
+            // Given
+            client.session.prompt.mockImplementationOnce(async () => {
+                throw Object.assign(new Error('boom'), { status: 500 });
+            });
             client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
 
+            // When
             const res = await post(path, { ...body, stream });
 
+            // Then
             expect(res.statusCode).toEqual(500);
             expect(res.body.error.message).toEqual('boom');
         });
 
-        test.each([
-            ['UND_ERR_HEADERS_TIMEOUT', false],
-            ['UND_ERR_HEADERS_TIMEOUT', true],
-            ['UND_ERR_BODY_TIMEOUT', false]
-        ])('a %s prompt timeout returns 504 and aborts (stream: %s)', async (code, stream) => {
-            client.session.prompt.mockRejectedValueOnce(fetchFailure(code));
+        test.each([true, false])('a declared InvalidRequestError thrown by session.prompt returns 400 (stream: %s)', async (stream) => {
+            // Given
+            client.session.prompt.mockImplementationOnce(async () => {
+                throw Object.assign(new Error('Invalid prompt'), { _tag: 'InvalidRequestError', name: 'InvalidRequestError' });
+            });
             client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
 
+            // When
             const res = await post(path, { ...body, stream });
 
-            expect(res.statusCode).toEqual(504);
-            expect(res.body.error.message).toEqual('Upstream timed out before the response was ready');
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+            // Then
+            expect(res.statusCode).toEqual(400);
+            expect(res.body.error.message).toEqual('Invalid prompt');
         });
 
-        test('other fetch failures keep the existing 500 without aborting', async () => {
-            client.session.prompt.mockRejectedValueOnce(fetchFailure('UND_ERR_SOCKET'));
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(500);
-            expect(res.body.error.message).toEqual('Internal Proxy Error');
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('an event failure cancels the pending prompt when the remote abort hangs', async () => {
-            client.session.prompt.mockImplementationOnce(never);
-            client.session.abort.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(subscription([
-                apiError({ message: 'Bad gateway', statusCode: 502 })
-            ]));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(502);
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalled();
-        });
-
-        test('an event reader exception cancels the pending prompt', async () => {
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(async () => ({
-                stream: (async function* () {
-                    yield connected;
-                    throw new Error('Event reader failed');
-                })()
+        test('a short idle setting does not reject before the subscription timeout', async () => {
+            // Given
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '500';
+            const realSetTimeout = global.setTimeout;
+            jest.spyOn(global, 'setTimeout').mockImplementation((fn, ms, ...args) =>
+                realSetTimeout(fn, ms === 500 ? 20 : (ms === 10_000 ? 40 : ms), ...args));
+            client.event.subscribe.mockImplementationOnce(() => ({
+                [Symbol.asyncIterator]: () => ({ next: () => never() })
             }));
 
+            // When
             const res = await post(path, body);
 
-            expect(res.statusCode).toEqual(500);
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).not.toHaveBeenCalled();
+            // Then
+            expect(res.statusCode).toEqual(502);
+            expect(res.body.error.message).toEqual('OpenCode event stream is unavailable');
         });
 
-        test.each(['session.create', 'event.subscribe'])('a client disconnect during %s prevents a prompt from starting', async (stage) => {
-            let eventSignal;
-            if (stage === 'session.create') {
-                client.session.create.mockImplementationOnce(async () => {
-                    await sleep(50);
-                    return { data: { id: SID } };
-                });
-            } else {
-                client.event.subscribe.mockImplementationOnce((options) => {
-                    eventSignal = options.signal;
-                    return { stream: (async function* () { await never(); })() };
-                });
-            }
-            const call = post(path, body);
-            const pending = call.then(
-                (res) => ({ res }),
-                (error) => ({ error })
+        test.each([true, false])('a premature event stream close before completion returns 502 (stream: %s)', async (stream) => {
+            // Given
+            client.event.subscribe.mockImplementationOnce(subscription([]));
+
+            // When
+            const res = await post(path, { ...body, stream });
+
+            // Then
+            expect(res.statusCode).toEqual(502);
+            expect(res.body.error.message).toContain('closed before completion');
+            expect(client.session.interrupt).toHaveBeenCalledWith(
+                { sessionID: SID },
+                { signal: expect.any(AbortSignal) }
             );
-            for (let i = 0; i < 20; i++) {
-                if (stage === 'event.subscribe' && eventSignal) break;
-                if (stage === 'session.create' && client.session.create.mock.calls.length > 0) break;
-                await sleep(5);
-            }
-
-            call.abort();
-            const { error } = await pending;
-            expect(error).toBeDefined();
-            await new Promise((resolve) => call.app.close(resolve));
-            const createOptions = client.session.create.mock.calls.at(-1)[0];
-            for (let i = 0; i < 20 && !createOptions.signal.aborted; i++) await sleep(5);
-            expect(createOptions.signal.aborted).toBe(true);
-            expect(client.session.prompt).not.toHaveBeenCalled();
-            await sleep(70);
-
-            expect(client.session.prompt).not.toHaveBeenCalled();
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-            if (stage === 'event.subscribe') expect(eventSignal.aborted).toBe(true);
         });
 
-        test('a client disconnect cancels the prompt despite regular progress', async () => {
-            let eventSignal;
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce((options) => {
-                eventSignal = options.signal;
-                return subscription([], async function* () {
-                    for (let i = 0; i < 20; i++) {
-                        await sleep(5);
-                        yield {
-                            type: 'message.part.delta',
-                            properties: { sessionID: SID, messageID: 'message-id', partID: 'part-id', field: 'text', delta: 'progress' }
-                        };
-                    }
-                    await never();
-                })();
-            });
-            const call = post(path, body);
-            const pending = call.then(
-                (res) => ({ res }),
-                (error) => ({ error })
+        test.each([true, false])('an idle v2 event stream times out and interrupts the session (stream: %s)', async (stream) => {
+            // Given
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            shorten('setTimeout', 10_000, 20);
+            shorten('setInterval', 15_000, 5);
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            // When
+            const res = await post(path, { ...body, stream });
+
+            // Then
+            expect(res.statusCode).toEqual(stream ? 200 : 504);
+            expect(res.text).toContain('Upstream timed out: no progress for 10000 ms');
+            expect(client.session.interrupt).toHaveBeenCalledWith(
+                { sessionID: SID },
+                { signal: expect.any(AbortSignal) }
             );
-            for (let i = 0; i < 20 && (!eventSignal || client.session.prompt.mock.calls.length === 0); i++) {
-                await sleep(5);
-            }
-            const promptOptions = client.session.prompt.mock.calls.at(-1)[0];
-            expect(promptOptions).toBeDefined();
-            expect(eventSignal).toBeDefined();
-
-            call.abort();
-            const { error } = await pending;
-            expect(error).toBeDefined();
-            await new Promise((resolve) => call.app.close(resolve));
-            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
-
-            expect(promptOptions.signal.aborted).toBe(true);
-            expect(eventSignal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
         });
 
-        test('a streaming client disconnect during subscribe aborts the session', async () => {
+        test.each([true, false])('a client disconnect during v2 subscription interrupts the session (stream: %s)', async (stream) => {
+            // Given
             let eventSignal;
             client.event.subscribe.mockImplementationOnce((options) => {
                 eventSignal = options.signal;
-                return { stream: (async function* () { await never(); })() };
+                return (async function* () { await never(); })();
             });
-            const call = post(path, { ...body, stream: true });
+            const call = post(path, { ...body, stream });
             const pending = call.then(
                 (res) => ({ res }),
                 (error) => ({ error })
             );
             for (let i = 0; i < 20 && !eventSignal; i++) await sleep(5);
 
+            // When
             call.abort();
             const { error } = await pending;
-            expect(error).toBeDefined();
             await new Promise((resolve) => call.app.close(resolve));
-            for (let i = 0; i < 20 && client.session.abort.mock.calls.length === 0; i++) await sleep(5);
+            for (let i = 0; i < 20 && client.session.interrupt.mock.calls.length === 0; i++) await sleep(5);
 
+            // Then
+            expect(error).toBeDefined();
             expect(client.session.prompt).not.toHaveBeenCalled();
             expect(eventSignal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+            expect(client.session.interrupt).toHaveBeenCalledWith(
+                { sessionID: SID },
+                { signal: expect.any(AbortSignal) }
+            );
         });
 
-        test('a streaming client disconnect after visible output aborts the prompt and session', async () => {
+        test.each([true, false])('a client disconnect during v2 progress interrupts the session (stream: %s)', async (stream) => {
+            // Given
             let eventSignal;
-            const part = { id: 'visible-part', messageID: 'assistant-message', sessionID: SID, type: 'text', text: '' };
-            client.session.prompt.mockImplementationOnce(never);
             client.event.subscribe.mockImplementationOnce((options) => {
                 eventSignal = options.signal;
-                return subscription([{ type: 'message.part.updated', properties: { part } }], async function* () {
+                return subscription([], async function* () {
                     for (let i = 0; i < 20; i++) {
                         await sleep(5);
-                        yield {
-                            type: 'message.part.delta',
-                            properties: { sessionID: SID, messageID: 'assistant-message', partID: part.id, field: 'text', delta: 'visible ' }
-                        };
+                        yield { type: 'session.text.delta', data: { sessionID: SID, assistantMessageID: 'm1', ordinal: 0, delta: 'progress ' } };
                     }
-                    await never();
+                    await new Promise(() => {});
                 })();
             });
-            const call = post(path, { ...body, stream: true });
+            const call = post(path, { ...body, stream });
             const pending = call.then(
                 (res) => ({ res }),
                 (error) => ({ error })
             );
             for (let i = 0; i < 20 && (!eventSignal || client.session.prompt.mock.calls.length === 0); i++) await sleep(5);
-            const promptOptions = client.session.prompt.mock.calls.at(-1)[0];
-            await sleep(20);
+            const promptOptions = client.session.prompt.mock.calls.at(-1)[1];
 
+            // When
             call.abort();
             const { error } = await pending;
-            expect(error).toBeDefined();
             await new Promise((resolve) => call.app.close(resolve));
             for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
 
+            // Then
+            expect(error).toBeDefined();
             expect(promptOptions.signal.aborted).toBe(true);
             expect(eventSignal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-        });
-
-        test('a client disconnect during renewal aborts a late session', async () => {
-            warp.warpEnabled.mockReturnValue(true);
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            let eventSignal;
-            let finishRenewal;
-            client.session.create
-                .mockImplementationOnce(async () => ({ data: { id: SID } }))
-                .mockImplementationOnce(() => new Promise((resolve) => { finishRenewal = resolve; }));
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce((options) => {
-                eventSignal = options.signal;
-                return subscription([retryStatus('Rate Limited', Date.now() + 30_000)])();
-            });
-            const call = post(path, body);
-            const pending = call.then(
-                (res) => ({ res }),
-                (error) => ({ error })
+            expect(client.session.interrupt).toHaveBeenCalledWith(
+                { sessionID: SID },
+                { signal: expect.any(AbortSignal) }
             );
-            for (let i = 0; i < 20 && client.session.create.mock.calls.length < 2; i++) await sleep(5);
-            expect(client.session.create.mock.calls.length).toEqual(2);
-            const renewalOptions = client.session.create.mock.calls[1][0];
-
-            call.abort();
-            const { error } = await pending;
-            expect(error).toBeDefined();
-            await new Promise((resolve) => call.app.close(resolve));
-            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
-
-            expect(renewalOptions.signal.aborted).toBe(true);
-            expect(eventSignal.aborted).toBe(true);
-            expect(client.session.prompt).toHaveBeenCalledTimes(1);
-            finishRenewal({ data: { id: 'renewed-session-id' } });
-            await sleep(20);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: 'renewed-session-id' } }));
         });
 
-        test('server heartbeats and other sessions do not hold a prompt open by default', async () => {
-            delete process.env.UPSTREAM_IDLE_TIMEOUT_MS;
-            shorten('setTimeout', 60_000, 20);
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(50);
-                return { data: { parts: [{ type: 'text', text: 'Should not win the race' }] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
-                for (let i = 0; i < 12; i++) {
-                    await sleep(5);
-                    yield { type: 'server.heartbeat', properties: {} };
-                    yield { type: 'session.updated', properties: { info: { id: 'another-session-id' } } };
-                }
-                await never();
-            }));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(504);
-            expect(res.body.error.message).toEqual('Upstream timed out: no progress for 60000 ms');
-            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toEqual(expect.any(Function));
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-        });
-
-        test.each(['message.part.delta', 'session.updated'])('%s session progress keeps a slow prompt alive', async (eventType) => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 20);
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(65);
-                return { data: { parts: [{ type: 'text', text: 'Slow but healthy' }] } };
-            });
-            const properties = eventType === 'session.updated'
-                ? { info: { id: SID } }
-                : { sessionID: SID, messageID: 'message-id', partID: 'part-id', field: 'text', delta: 'progress' };
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
-                for (let i = 0; i < 5; i++) {
-                    await sleep(15);
-                    yield { type: eventType, properties };
-                }
-                await never();
-            }));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(200);
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(false);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('a closed event stream lets the prompt finish without an idle timeout', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 20);
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(40);
-                return { data: { parts: [{ type: 'text', text: 'Finished after EOF' }] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription([]));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(200);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('a closed event stream retains a fallback timeout', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 300_000, 20);
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(subscription([]));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(504);
-            expect(res.body.error.message).toEqual('Upstream timed out after the event stream closed');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-        });
-
-        test.each([false, true])('streaming EOF with prompt success finishes the response (partial: %s)', async (partial) => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            const part = { id: 'eof-text', messageID: 'assistant-message', sessionID: SID, type: 'text', text: 'Hello' };
-            const initial = partial
-                ? [
-                    { type: 'message.part.updated', properties: { part: { ...part, text: '' } } },
-                    { type: 'message.part.delta', properties: { sessionID: SID, messageID: 'assistant-message', partID: part.id, field: 'text', delta: 'Hel' } }
-                ]
-                : [];
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(40);
-                return { data: { parts: [part] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription(initial));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain(partial ? 'Hel' : 'Hello');
-            if (partial) expect(res.text).toContain('lo');
-            expect(res.text).not.toContain('HelHello');
-            expect(res.text).toContain('data: [DONE]');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('streaming EOF preserves a length finish reason', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            client.session.prompt.mockImplementationOnce(async () => ({
-                data: {
-                    info: { finish: 'length' },
-                    parts: [{ id: 'eof-length', messageID: 'assistant-message', sessionID: SID, type: 'text', text: 'Truncated at EOF' }]
-                }
-            }));
-            client.event.subscribe.mockImplementationOnce(subscription([]));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('Truncated at EOF');
-            expect(res.text).toContain('data: [DONE]');
-            if (path.endsWith('chat/completions')) expect(res.text).toContain('"finish_reason":"length"');
-            else expect(res.text).toContain('response.completed');
-        });
-
-        test('a zero idle timeout disables the watchdog', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '0';
-            shorten('setTimeout', 60_000, 20);
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(40);
-                return { data: { parts: [{ type: 'text', text: 'Finished without a deadline' }] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(200);
-            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toBeUndefined();
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('a terminal SSE event cancels a pending fetch without aborting the completed session', async () => {
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(subscription([
-                { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: SID, role: 'assistant', finish: 'stop' } } }
-            ], async function* () { await never(); }));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('data: [DONE]');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('streaming uses the progress watchdog fetch by default', async () => {
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toEqual(expect.any(Function));
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('streaming with a zero idle timeout keeps the default fetch', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '0';
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toBeUndefined();
-        });
-
-        test('streaming progress keeps a slow prompt alive', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 20);
-            const part = { id: 'stream-text', messageID: 'assistant-message', sessionID: SID, type: 'text', text: '' };
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(65);
-                return { data: { parts: [{ type: 'text', text: 'Slow stream' }] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription([{ type: 'message.part.updated', properties: { part } }], async function* () {
-                for (let i = 0; i < 4; i++) {
-                    await sleep(15);
-                    yield {
-                        type: 'message.part.delta',
-                        properties: { sessionID: SID, messageID: 'assistant-message', partID: part.id, field: 'text', delta: 'progress ' }
-                    };
-                }
-                yield {
-                    type: 'message.updated',
-                    properties: { info: { id: 'assistant-message', sessionID: SID, role: 'assistant', finish: 'stop' } }
-                };
-            }));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('progress');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('streaming inactivity becomes an SSE error after keepalive', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 30);
-            shorten('setInterval', 15_000, 5);
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
-                for (let i = 0; i < 20; i++) {
-                    await sleep(5);
-                    yield { type: 'server.heartbeat', properties: {} };
-                }
-                await never();
-            }));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain(': keepalive');
-            expect(res.text).toContain('Upstream timed out: no progress for 10000 ms');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-        });
-
-        test('finish length completes streaming before the idle watchdog', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 20);
-            const part = { id: 'length-text', messageID: 'assistant-message', sessionID: SID, type: 'text', text: '' };
-            client.session.prompt.mockImplementationOnce(async () => {
-                await sleep(40);
-                return { data: { parts: [{ type: 'text', text: 'Truncated answer' }] } };
-            });
-            client.event.subscribe.mockImplementationOnce(subscription([
-                { type: 'message.part.updated', properties: { part } },
-                { type: 'message.part.delta', properties: { sessionID: SID, messageID: 'assistant-message', partID: part.id, field: 'text', delta: 'Truncated answer' } },
-                { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: SID, role: 'assistant', finish: 'length' } } }
-            ], async function* () { await never(); }));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('Truncated answer');
-            expect(res.text).toContain('data: [DONE]');
-            expect(res.text).not.toContain('504');
-            if (path.endsWith('chat/completions')) expect(res.text).toContain('"finish_reason":"length"');
-            else expect(res.text).toContain('response.completed');
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('streaming EOF retains a fallback timeout', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 300_000, 20);
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce(subscription([]));
-
-            const res = await post(path, { ...body, stream: true });
-
-            expect(res.statusCode).toEqual(504);
-            expect(res.body.error.message).toEqual('Upstream timed out after the event stream closed');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
-            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
-        });
-
-        test('an excessive idle timeout is capped instead of overflowing', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '9999999999';
-            const timeoutSpy = jest.spyOn(global, 'setTimeout');
-
-            const res = await post(path, body);
-
-            expect(res.statusCode).toEqual(200);
-            expect(timeoutSpy).toHaveBeenCalledWith(expect.any(Function), 300_000);
-            expect(timeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 9_999_999_999);
-        });
-
-        test('an abort that never settles does not delay the error', async () => {
-            client.session.abort.mockImplementationOnce(never);
+        test('an interrupt that never settles does not delay the error', async () => {
+            // Given
+            client.session.interrupt.mockImplementationOnce(never);
             client.event.subscribe.mockImplementationOnce(
                 subscription([retryStatus('Rate Limited', Date.now() + 10_000)])
             );
 
+            // When
             const res = await post(path, { ...body, stream: true });
 
+            // Then
             expect(res.statusCode).toEqual(429);
         });
 
         test('a failure after the first keepalive is sent as an SSE event', async () => {
+            // Given
             shorten('setInterval', 15_000, 5);
             client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
                 await sleep(40);
                 yield retryStatus('Rate Limited', Date.now() + 10_000);
             }));
 
+            // When
             const res = await post(path, { ...body, stream: true });
 
+            // Then
             expect(res.statusCode).toEqual(200);
             expect(res.text).toContain(': keepalive');
             expect(res.text).toContain('rate_limit_exceeded');
@@ -1257,247 +1482,138 @@ describe('Upstream failures (rate limits)', () => {
         [new Date(Date.now() + 120_000).toUTCString(), 110, 121],
         ['Sun Nov  6 08:49:37 1994', 0, 0]
     ])('Retry-After "%s" is preserved', async (value, min, max) => {
+        // Given
         client.event.subscribe.mockImplementationOnce(subscription([
-            apiError({ message: 'Slow down', statusCode: 429, responseHeaders: { 'retry-after': value } })
+            executionFailed({ message: 'Slow down', status: 429, responseHeaders: { 'retry-after': value } })
         ]));
 
+        // When
         const res = await chat({ stream: true });
 
+        // Then
         expect(res.header['retry-after']).toMatch(/^\d+$/);
         expect(Number(res.header['retry-after'])).toBeGreaterThanOrEqual(min);
         expect(Number(res.header['retry-after'])).toBeLessThanOrEqual(max);
     });
-    describe('with WARP enabled', () => {
+
+    describe('WARP recovery with v2 events', () => {
+        const limited = retryScheduled({ error: { status: 429, message: 'Rate limited', retryAfterMs: 30000 } });
+        const recovered = goodEvents.map(event => ({ ...event, data: { ...event.data, sessionID: 'fresh' } }));
         beforeEach(() => {
-            warp.warpEnabled.mockReturnValue(true);
+            process.env.WARP_ENABLED = 'true';
+            switchToWarp.mockReset().mockResolvedValue({ changed: true });
         });
 
-        test('switches to WARP and retries on a rate limit (streaming)', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            client.event.subscribe.mockImplementationOnce(
-                subscription([retryStatus('Rate Limited', Date.now() + 30_000), ...goodEvents])
-            );
-            const promptCalls = client.session.prompt.mock.calls.length;
+        describe.each(endpoints)('%s', (path, body) => {
+            test.each([true, false])('replays in a fresh session and ignores old events (stream: %s)', async stream => {
+                client.session.create.mockResolvedValueOnce({ id: SID }).mockResolvedValueOnce({ id: 'fresh' });
+                const stale = { type: 'session.text.delta', data: { sessionID: SID, delta: 'stale' } };
+                client.event.subscribe
+                    .mockImplementationOnce(subscription(stream ? [limited] : [stale, limited]))
+                    .mockImplementationOnce(subscription([stale, ...recovered]));
 
-            const res = await chat({ stream: true });
+                const res = await post(path, { ...body, stream });
 
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('Recovered');
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-            expect(client.session.prompt.mock.calls.length - promptCalls).toEqual(2);
-        });
-
-        test('switches to WARP and retries on a rate limit (non-streaming)', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            client.session.prompt
-                .mockImplementationOnce(() => new Promise(() => {}))
-                .mockImplementationOnce(async () => ({ data: { parts: [{ type: 'text', text: 'Recovered' }] } }));
-            client.event.subscribe.mockImplementationOnce(
-                subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
-            );
-
-            const res = await chat();
-
-            expect(res.statusCode).toEqual(200);
-            expect(res.body.choices[0].message.content).toEqual('Recovered');
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-            const attempts = client.session.prompt.mock.calls.slice(-2);
-            expect(attempts[0][0].signal.aborted).toBe(true);
-            expect(attempts[1][0].signal.aborted).toBe(false);
-        });
-
-        test('returns the 429 when the new identity does not change the IP', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: false, oldIp: '1.1.1.1', reason: 'same IP' });
-            client.event.subscribe.mockImplementationOnce(
-                subscription([retryStatus('Rate Limited', Date.now() + 30_000)])
-            );
-
-            const res = await chat({ stream: true });
-
-            expect(res.statusCode).toEqual(429);
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-        });
-
-        test('switches only once per request, then returns 429', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true });
-            client.event.subscribe.mockImplementationOnce(subscription([
-                retryStatus('Rate Limited', Date.now() + 30_000),
-                retryStatus('Rate Limited', Date.now() + 30_000)
-            ]));
-
-            const res = await chat({ stream: true });
-
-            expect(res.statusCode).toEqual(429);
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-        });
-
-        test('holds a new prompt until the switch to WARP is done', async () => {
-            let done;
-            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
-            client.event.subscribe.mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
-            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
-            const limited = chat().then((res) => res);
-            await sleep(30);
-            const sent = client.session.prompt.mock.calls.length;
-
-            const next = chat().then((res) => res);
-            await sleep(30);
-            expect(client.session.prompt.mock.calls.length).toEqual(sent);
-            done({ changed: false, reason: 'mock' });
-
-            expect((await limited).statusCode).toEqual(429);
-            expect((await next).statusCode).toEqual(200);
-        });
-
-        test('cancels the WARP initiator without releasing prompts before the real switch ends', async () => {
-            let done;
-            let eventSignal;
-            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
-            client.session.prompt.mockImplementationOnce(never);
-            client.event.subscribe.mockImplementationOnce((options) => {
-                eventSignal = options.signal;
-                return subscription([retryStatus('Rate Limited', Date.now() + 30_000)])();
+                expect(res.statusCode).toBe(200);
+                expect(res.text).toContain('Recovered');
+                expect(res.text).not.toContain('stale');
+                expect(switchToWarp).toHaveBeenCalledWith(30);
+                expect(client.session.interrupt).toHaveBeenCalledTimes(1);
+                expect(client.session.prompt.mock.calls.map(([input]) => input.sessionID)).toEqual([SID, 'fresh']);
             });
-            const call = chat();
-            const pending = call.then(
-                (res) => ({ res }),
-                (error) => ({ error })
-            );
-            for (let i = 0; i < 20 && warp.switchToWarp.mock.calls.length === 0; i++) await sleep(5);
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-            const promptOptions = client.session.prompt.mock.calls.at(-1)[0];
 
-            call.abort();
-            const { error } = await pending;
-            expect(error).toBeDefined();
-            await new Promise((resolve) => call.app.close(resolve));
-            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
+            test('does not replay streamed content', async () => {
+                client.event.subscribe.mockImplementationOnce(subscription([goodEvents[0], limited]));
+                const res = await post(path, { ...body, stream: true });
+                expect(res.text).toContain('rate_limit_error');
+                expect(switchToWarp).not.toHaveBeenCalled();
+            });
+        });
 
-            expect(promptOptions.signal.aborted).toBe(true);
-            expect(eventSignal.aborted).toBe(true);
-            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+        test('stores the renewed session for continuations and never replays a continuation', async () => {
+            client.session.create.mockResolvedValueOnce({ id: SID }).mockResolvedValueOnce({ id: 'fresh' });
+            client.event.subscribe.mockImplementationOnce(subscription([limited]))
+                .mockImplementationOnce(subscription(recovered))
+                .mockImplementationOnce(subscription([{ ...limited, data: { ...limited.data, sessionID: 'fresh' } }]));
+            const first = await post('/v1/responses', { input: 'Hi', instructions: 'Be concise.' });
+            expect(client.experimental.session.instructions.entry.put).toHaveBeenLastCalledWith({
+                sessionID: 'fresh', key: 'system', value: 'Be concise.'
+            }, { signal: expect.any(AbortSignal) });
 
-            const second = chat().then((res) => res);
-            for (let i = 0; i < 20 && client.event.subscribe.mock.calls.length < 2; i++) await sleep(5);
-            expect(client.session.prompt).toHaveBeenCalledTimes(1);
-            done({ changed: false, reason: 'mock' });
+            const res = await post('/v1/responses', { input: 'Again', previous_response_id: first.body.id });
 
-            expect((await second).statusCode).toEqual(200);
+            expect(res.statusCode).toBe(429);
+            expect(switchToWarp).toHaveBeenCalledTimes(1);
+            expect(client.session.prompt.mock.calls.at(-1)[0].sessionID).toBe('fresh');
+        });
+
+        test('stops after one switch when prompt submission fails and the next session is limited', async () => {
+            client.session.prompt.mockRejectedValueOnce(Object.assign(new Error('Rate limited'), { status: 429 }));
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }))
+                .mockImplementationOnce(subscription([limited]));
+            const res = await chat();
+            expect(res.statusCode).toBe(429);
+            expect(switchToWarp).toHaveBeenCalledTimes(1);
             expect(client.session.prompt).toHaveBeenCalledTimes(2);
         });
 
-        test('cancels a prompt waiting for WARP when its client disconnects', async () => {
-            let done;
-            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
-            client.event.subscribe.mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
-            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
-            const limited = chat().then((res) => res);
-            await sleep(30);
+        test('keeps the original error if the route does not change', async () => {
+            switchToWarp.mockResolvedValueOnce({ changed: false });
+            client.event.subscribe.mockImplementationOnce(subscription([limited]));
+            const res = await chat();
+            expect(res.statusCode).toBe(429);
+            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+        });
 
-            const second = chat();
-            const abandoned = second.then(
+        test('keeps the next prompt waiting for the real switch after the initiator disconnects', async () => {
+            // Given
+            const switchResult = Promise.withResolvers();
+            let eventSignal;
+            switchToWarp.mockImplementationOnce(() => switchResult.promise);
+            client.event.subscribe.mockImplementationOnce((options) => {
+                eventSignal = options.signal;
+                return subscription([limited])(options);
+            });
+            const first = chat();
+            const abandoned = first.then(
                 (res) => ({ res }),
                 (error) => ({ error })
             );
+            for (let i = 0; i < 20 && switchToWarp.mock.calls.length === 0; i++) await sleep(5);
+            first.abort();
+            await abandoned;
+            await new Promise((resolve) => first.app.close(resolve));
+            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
+
+            // When
+            const second = chat().then((res) => res);
             for (let i = 0; i < 20 && client.event.subscribe.mock.calls.length < 2; i++) await sleep(5);
-            expect(client.event.subscribe.mock.calls.length).toBeGreaterThanOrEqual(2);
-            const promptCalls = client.session.prompt.mock.calls.length;
-            second.abort();
-            const { error } = await abandoned;
-            expect(error).toBeDefined();
-            await new Promise((resolve) => second.app.close(resolve));
-            expect(client.session.prompt.mock.calls.length).toEqual(promptCalls);
-            for (let i = 0; i < 20 && client.session.abort.mock.calls.length < 2; i++) await sleep(5);
-            expect(client.session.abort).toHaveBeenCalledTimes(2);
+            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+            switchResult.resolve({ changed: false });
 
-            done({ changed: false, reason: 'mock' });
-            expect((await limited).statusCode).toEqual(429);
-            expect(client.session.prompt.mock.calls.length).toEqual(promptCalls);
+            // Then
+            expect((await second).statusCode).toBe(200);
+            expect(client.session.prompt).toHaveBeenCalledTimes(2);
+            expect(switchToWarp).toHaveBeenCalledTimes(1);
         });
 
-        test('does not switch once output has reached the client', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            client.event.subscribe.mockImplementationOnce(
-                subscription([goodEvents[0], retryStatus('Rate Limited', Date.now() + 30_000)])
-            );
-
-            const res = await chat({ stream: true });
-
-            expect(res.text).toContain('rate_limit_error');
-            expect(warp.switchToWarp).not.toHaveBeenCalled();
-        });
-
-        test('switches when the prompt call itself is rate limited (streaming)', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            client.session.prompt
-                .mockImplementationOnce(async () => ({ error: { name: 'APIError', data: { statusCode: 429, message: 'Rate Limited' } } }))
-                .mockImplementationOnce(async () => ({ data: {} }));
+        test('does not switch during another active prompt', async () => {
+            const ready = Promise.withResolvers();
+            const finish = Promise.withResolvers();
             client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
-                await sleep(20);
+                ready.resolve();
+                await finish.promise;
                 yield* goodEvents;
-            }));
+            })).mockImplementationOnce(subscription([limited]));
+            const healthy = chat().then(res => res);
+            await ready.promise;
 
-            const res = await chat({ stream: true });
+            const res = await chat();
+            finish.resolve();
 
-            expect(res.statusCode).toEqual(200);
-            expect(res.text).toContain('Recovered');
-            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
-        });
-
-        const limitedPrompt = async () => ({ error: { name: 'APIError', data: { statusCode: 429, message: 'Rate Limited' } } });
-
-        test('does not abort when the prompt call fails and no retry follows', async () => {
-            warp.warpEnabled.mockReturnValue(false);
-            client.session.prompt.mockImplementationOnce(limitedPrompt);
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
-
-            const res = await chat({ stream: true });
-
-            expect(res.statusCode).toEqual(429);
-            expect(client.session.abort).not.toHaveBeenCalled();
-        });
-
-        test('does not switch while another request is in flight', async () => {
-            let finish;
-            client.session.prompt.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-            client.event.subscribe
-                .mockImplementationOnce(subscription([], async function* () { await never(); }))
-                .mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
-            const healthy = chat().then((res) => res);
-            await sleep(30);
-            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
-
-            const limited = await chat();
-            finish({ data: { parts: [{ type: 'text', text: 'Recovered' }] } });
-
-            expect(limited.statusCode).toEqual(429);
-            expect((await healthy).statusCode).toEqual(200);
-            expect(warp.switchToWarp).not.toHaveBeenCalled();
-        });
-
-        test('does not retry a previous_response_id request', async () => {
-            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
-            const first = await post('/v1/responses', { input: 'Hi', stream: true });
-            const id = /resp_[0-9a-f-]+/.exec(first.text)?.[0];
-            client.session.prompt.mockImplementationOnce(limitedPrompt);
-            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
-
-            const res = await post('/v1/responses', { input: 'Again', previous_response_id: id });
-
-            expect(res.statusCode).toEqual(429);
-            expect(warp.switchToWarp).not.toHaveBeenCalled();
-        });
-
-        test('does not switch for non-rate-limit failures', async () => {
-            client.event.subscribe.mockImplementationOnce(subscription([{
-                type: 'session.error',
-                properties: { sessionID: SID, error: { name: 'APIError', data: { message: 'Bad gateway', statusCode: 502, isRetryable: true } } }
-            }]));
-
-            const res = await chat({ stream: true });
-
-            expect(res.statusCode).toEqual(502);
-            expect(warp.switchToWarp).not.toHaveBeenCalled();
+            expect((await healthy).statusCode).toBe(200);
+            expect(res.statusCode).toBe(429);
+            expect(switchToWarp).not.toHaveBeenCalled();
         });
     });
 });
