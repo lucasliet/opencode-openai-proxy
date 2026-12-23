@@ -4,6 +4,7 @@ import bodyParser from 'body-parser';
 import cors from 'cors';
 import axios from 'axios';
 import { OpenCode } from '@opencode/client';
+import { createBlockTracker } from './stream-blocks.js';
 import { createToolStream } from './stream-tool.js';
 import {
     UpstreamError,
@@ -21,6 +22,7 @@ const DEFAULT_MODEL_ID = 'big-pickle';
 const DEFAULT_MODEL_CREATED_UNIX = 1704067200;
 const RESPONSE_STATE_TTL_MS = 30 * 60 * 1000;
 const responseState = new Map();
+const sessionTurns = new Map();
 
 app.use(cors());
 app.use(bodyParser.json({ limit: '50mb' }));
@@ -283,9 +285,52 @@ async function prepareSession(client, { existingSessionId, providerId, modelId, 
             key: 'system',
             value: systemPrompt
         }, { signal });
+    } else if (existingSessionId) {
+        await client.experimental.session.instructions.entry.remove({
+            sessionID: sessionId,
+            key: 'system'
+        }, { signal });
     }
 
     return sessionId;
+}
+
+/**
+ * Serializes continuations that share a session so model, instructions, and events cannot mix.
+ *
+ * @param {string | undefined} sessionId Existing session ID, if this is a continuation
+ * @param {AbortSignal} signal Client disconnect signal
+ * @returns {Promise<() => void>} Idempotent queue release
+ */
+async function acquireSessionTurn(sessionId, signal) {
+    if (!sessionId) return () => {};
+    const previous = sessionTurns.get(sessionId) || Promise.resolve();
+    let releaseCurrent;
+    const current = new Promise((resolve) => { releaseCurrent = resolve; });
+    sessionTurns.set(sessionId, current);
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        if (sessionTurns.get(sessionId) === current) sessionTurns.delete(sessionId);
+        releaseCurrent();
+    };
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(true);
+        if (signal.aborted) onDisconnect();
+        else signal.addEventListener('abort', onDisconnect, { once: true });
+    });
+    try {
+        const abandoned = await Promise.race([previous, disconnected]);
+        if (abandoned === true || signal.aborted) {
+            previous.then(release, release);
+            throw new UpstreamError({ status: 499, kind: 'client_disconnect', message: 'Client disconnected' });
+        }
+        return release;
+    } finally {
+        signal.removeEventListener('abort', onDisconnect);
+    }
 }
 
 /**
@@ -298,24 +343,32 @@ async function prepareSession(client, { existingSessionId, providerId, modelId, 
  */
 async function prepareTurn(client, res, { fullPromptText, files, ...options }) {
     const disconnect = watchClientDisconnect(res);
-    const turn = {
-        id: await prepareSession(client, { ...options, signal: disconnect.signal }),
-        signal: disconnect.signal,
-        closed: () => disconnect.signal.aborted || res.destroyed,
-        canRetry: () => !options.existingSessionId && !disconnect.signal.aborted && !res.headersSent,
-        renew: async () => {
-            turn.id = await prepareSession(client, { ...options, signal: disconnect.signal });
-        },
-        fire: (signal) => client.session.prompt({
-            sessionID: turn.id,
-            text: fullPromptText,
-            ...(files.length > 0 ? { files } : {})
-        }, {
-            signal: signal ? AbortSignal.any([disconnect.signal, signal]) : disconnect.signal
-        })
-    };
-    res.once('close', () => turn.close?.());
-    return turn;
+    let release;
+    try {
+        release = await acquireSessionTurn(options.existingSessionId, disconnect.signal);
+        const turn = {
+            id: await prepareSession(client, { ...options, signal: disconnect.signal }),
+            signal: disconnect.signal,
+            release,
+            closed: () => disconnect.signal.aborted || res.destroyed,
+            canRetry: () => !options.existingSessionId && !disconnect.signal.aborted && !res.headersSent,
+            renew: async () => {
+                turn.id = await prepareSession(client, { ...options, signal: disconnect.signal });
+            },
+            fire: (signal) => client.session.prompt({
+                sessionID: turn.id,
+                text: fullPromptText,
+                ...(files.length > 0 ? { files } : {})
+            }, {
+                signal: signal ? AbortSignal.any([disconnect.signal, signal]) : disconnect.signal
+            })
+        };
+        res.once('close', () => turn.close?.());
+        return turn;
+    } catch (error) {
+        release?.();
+        throw error;
+    }
 }
 
 /**
@@ -609,6 +662,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
             const completionId = `chatcmpl-${crypto.randomUUID()}`;
             const toolStream = createToolStream();
+            const blocks = createBlockTracker();
             let streamedText = '';
             let streamedReasoning = '';
             let insideReasoning = false;
@@ -644,8 +698,10 @@ app.post('/v1/chat/completions', async (req, res) => {
 
                     const eventPayload = event.data;
 
-                    if (event.type === 'session.reasoning.delta') {
-                        const delta = eventPayload.delta;
+                    if (event.type === 'session.reasoning.delta' || event.type === 'session.reasoning.ended') {
+                        const delta = event.type === 'session.reasoning.ended'
+                            ? blocks.finish('reasoning', eventPayload)
+                            : blocks.append('reasoning', eventPayload);
                         if (!delta) continue;
                         if (!insideReasoning) {
                             writeChatDeltaChunk(res, completionId, modelLabel, '<think>\n');
@@ -653,8 +709,10 @@ app.post('/v1/chat/completions', async (req, res) => {
                         }
                         streamedReasoning += delta;
                         writeChatDeltaChunk(res, completionId, modelLabel, delta);
-                    } else if (event.type === 'session.text.delta') {
-                        const delta = eventPayload.delta;
+                    } else if (event.type === 'session.text.delta' || event.type === 'session.text.ended') {
+                        const delta = event.type === 'session.text.ended'
+                            ? blocks.finish('text', eventPayload)
+                            : blocks.append('text', eventPayload);
                         if (!delta) continue;
                         if (insideReasoning) {
                             writeChatDeltaChunk(res, completionId, modelLabel, '\n</think>\n\n');
@@ -865,6 +923,7 @@ app.post('/v1/responses', async (req, res) => {
             let rawReasoningText = '';
             let outputText = '';
             const toolStream = createToolStream();
+            const blocks = createBlockTracker();
             let insideReasoning = false;
             let startedEmitted = false;
             let completed = false;
@@ -943,8 +1002,10 @@ app.post('/v1/responses', async (req, res) => {
 
                     const eventPayload = event.data;
 
-                    if (event.type === 'session.reasoning.delta') {
-                        const delta = eventPayload.delta;
+                    if (event.type === 'session.reasoning.delta' || event.type === 'session.reasoning.ended') {
+                        const delta = event.type === 'session.reasoning.ended'
+                            ? blocks.finish('reasoning', eventPayload)
+                            : blocks.append('reasoning', eventPayload);
                         if (!delta) continue;
                         emitStarted();
 
@@ -969,8 +1030,10 @@ app.post('/v1/responses', async (req, res) => {
                         });
                         rawReasoningText += delta;
                         outputText += delta;
-                    } else if (event.type === 'session.text.delta') {
-                        const delta = eventPayload.delta;
+                    } else if (event.type === 'session.text.delta' || event.type === 'session.text.ended') {
+                        const delta = event.type === 'session.text.ended'
+                            ? blocks.finish('text', eventPayload)
+                            : blocks.append('text', eventPayload);
                         if (!delta) continue;
                         emitStarted();
 

@@ -53,7 +53,8 @@ jest.unstable_mockModule('@opencode/client', () => {
             session: {
                 instructions: {
                     entry: {
-                        put: jest.fn(async () => undefined)
+                        put: jest.fn(async () => undefined),
+                        remove: jest.fn(async () => undefined)
                     }
                 }
             }
@@ -140,6 +141,7 @@ describe('Proxy OpenAI API', () => {
         client.session.interrupt.mockClear();
         client.session.prompt.mockClear();
         client.experimental.session.instructions.entry.put.mockClear();
+        client.experimental.session.instructions.entry.remove.mockClear();
         client.event.subscribe.mockClear();
         OpenCode.make.mockClear();
     });
@@ -182,6 +184,20 @@ describe('Proxy OpenAI API', () => {
                 Authorization: 'Basic ' + Buffer.from('opencode:v2-password').toString('base64')
             })
         }));
+    });
+
+    test('should prefer OPENCODE_SERVER_PASSWORD when both password variables are set', async () => {
+        // Given
+        process.env.OPENCODE_SERVER_PASSWORD = 'server-password';
+        process.env.OPENCODE_PASSWORD = 'other-password';
+
+        // When
+        const res = await request(app)
+            .get('/v1/models')
+            .set('Authorization', 'Bearer server-password');
+
+        // Then
+        expect(res.statusCode).toEqual(200);
     });
 
     test('GET /v1/models should return OpenAI-compatible model list', async () => {
@@ -378,6 +394,68 @@ describe('Proxy OpenAI API', () => {
         expect(itemDone.item.content[0].text).toBe(deltas);
     });
 
+    test('POST /v1/chat/completions emits final text and reasoning snapshots without deltas or duplication', async () => {
+        // Given
+        const sessionId = 'test-session-id';
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.reasoning.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Final thought' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Par' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 3, reasoning: 1 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+
+        // When
+        const res = await request(app)
+            .post('/v1/chat/completions')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', messages: [{ role: 'user', content: 'Hello' }], stream: true });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        expect(res.text).toContain('Final thought');
+        expect(res.text).toContain('Par');
+        expect(res.text).toContain('tial answer');
+        expect(res.text).not.toContain('Partial answerPartial answer');
+        expect(res.text).toContain('data: [DONE]');
+    });
+
+    test('POST /v1/responses emits final text and reasoning snapshots without deltas or duplication', async () => {
+        // Given
+        const sessionId = 'test-session-id';
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.reasoning.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Final thought' } };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Par' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, text: 'Partial answer' } };
+            yield { type: 'session.step.ended', data: { sessionID: sessionId, finish: 'stop', tokens: { input: 1, output: 3, reasoning: 1 } } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+
+        // When
+        const res = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Hello', stream: true });
+
+        // Then
+        expect(res.statusCode).toEqual(200);
+        const completedLine = res.text.split('\n').find((line) => line.includes('"type":"response.completed"'));
+        const completed = JSON.parse(completedLine.slice('data: '.length));
+        const finalText = completed.response.output[0].content[0].text;
+        expect(finalText).toContain('Final thought');
+        expect(finalText).toContain('Partial answer');
+        expect(finalText).not.toContain('Partial answerPartial answer');
+        const deltas = res.text.split('\n')
+            .filter((line) => line.includes('"type":"response.output_text.delta"'))
+            .map((line) => JSON.parse(line.slice('data: '.length)).delta)
+            .join('');
+        expect(finalText).toBe(deltas);
+    });
+
     test('POST /v1/chat/completions should support multimodal content (images) via v2 files', async () => {
         // When
         const res = await request(app)
@@ -528,6 +606,212 @@ describe('Proxy OpenAI API', () => {
         expect(client.session.switchModel).toHaveBeenCalledWith({
             sessionID: 'test-session-id',
             model: { providerID: 'openrouter', id: 'meta/muse-ember-1.1:free' }
+        }, { signal: expect.any(AbortSignal) });
+    });
+
+    test('POST /v1/responses serializes parallel continuations of the same session', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const releaseFirst = Promise.withResolvers();
+        const order = [];
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                order.push('first-start');
+                yield { type: 'server.connected', data: {} };
+                await releaseFirst.promise;
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'First result' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                order.push('second-start');
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Second result' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        let secondSettled = false;
+        const first = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'First continuation' })
+            .then((res) => {
+                order.push('first-end');
+                return res;
+            });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const second = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'Second continuation' })
+            .then((res) => {
+                secondSettled = true;
+                order.push('second-end');
+                return res;
+            });
+
+        // When
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(secondSettled).toBe(false);
+        order.push('release');
+        releaseFirst.resolve();
+        const [firstResult, secondResult] = await Promise.all([first, second]);
+
+        // Then
+        expect(firstResult.body.output_text).toContain('First result');
+        expect(firstResult.body.output_text).not.toContain('Second result');
+        expect(secondResult.body.output_text).toContain('Second result');
+        expect(secondResult.body.output_text).not.toContain('First result');
+        expect(order).toEqual(['first-start', 'release', 'second-start', 'first-end', 'second-end']);
+    });
+
+    test('POST /v1/responses keeps the queue after a waiting continuation is cancelled', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const releaseA = Promise.withResolvers();
+        const order = [];
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                order.push('a-start');
+                yield { type: 'server.connected', data: {} };
+                await releaseA.promise;
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'A-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                order.push('c-start');
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'C-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        const a = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const bCall = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'B continuation' });
+        const b = bCall.then(
+            (res) => ({ res }),
+            (error) => ({ error })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        // When
+        bCall.abort();
+        await b;
+        await new Promise((resolve) => bCall.app.close(resolve));
+        const c = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'C continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(order).not.toContain('c-start');
+        order.push('release-a');
+        releaseA.resolve();
+        const [aResult, cResult] = await Promise.all([a, c]);
+
+        // Then
+        expect(aResult.body.output_text).toContain('A-OUT');
+        expect(cResult.body.output_text).toContain('C-OUT');
+        expect(cResult.body.output_text).not.toContain('A-OUT');
+        expect(order).toEqual(['a-start', 'release-a', 'c-start']);
+    });
+
+    test('POST /v1/responses waits for a slow interrupt before releasing the next continuation', async () => {
+        // Given
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        const sessionId = 'test-session-id';
+        const order = [];
+        client.session.interrupt.mockImplementationOnce(async () => {
+            order.push('interrupt-start');
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            order.push('interrupt-end');
+            return { interrupted: true };
+        });
+        const limited = {
+            type: 'session.retry.scheduled',
+            data: { sessionID: sessionId, assistantMessageID: 'm1', attempt: 1, error: { status: 429, message: 'Rate limited', retryAfterMs: 1000 } }
+        };
+        client.event.subscribe
+            .mockImplementationOnce(() => (async function* () {
+                yield { type: 'server.connected', data: {} };
+                yield limited;
+            })())
+            .mockImplementationOnce(() => (async function* () {
+                yield { type: 'server.connected', data: {} };
+                yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'B-OUT' } };
+                yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+            })());
+        const a = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        client.session.prompt.mockImplementationOnce(async (input) => {
+            order.push('b-prompt');
+            return { id: 'msg_user_b', sessionID: input.sessionID, type: 'user' };
+        });
+
+        // When
+        const b = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'B continuation' })
+            .then((res) => res);
+        expect((await a).statusCode).toEqual(429);
+        const bResult = await b;
+
+        // Then
+        expect(bResult.statusCode).toEqual(200);
+        expect(bResult.body.output_text).toContain('B-OUT');
+        expect(order).toEqual(['interrupt-start', 'interrupt-end', 'b-prompt']);
+    });
+
+    test('POST /v1/responses replaces instructions per continuation and clears them when omitted', async () => {
+        // Given
+        const first = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'First', instructions: 'Old instructions' });
+        expect(first.statusCode).toEqual(200);
+
+        // When
+        const second = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: first.body.id, input: 'Second without instructions' });
+
+        // Then
+        expect(second.statusCode).toEqual(200);
+        expect(client.experimental.session.instructions.entry.remove).toHaveBeenCalledWith({
+            sessionID: 'test-session-id', key: 'system'
+        }, { signal: expect.any(AbortSignal) });
+
+        // When
+        const third = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: second.body.id, input: 'Third', instructions: 'New instructions' });
+
+        // Then
+        expect(third.statusCode).toEqual(200);
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenLastCalledWith({
+            sessionID: 'test-session-id', key: 'system', value: 'New instructions'
         }, { signal: expect.any(AbortSignal) });
     });
 
@@ -1070,7 +1354,7 @@ describe('Upstream failures (rate limits and v2 events)', () => {
                         await sleep(5);
                         yield { type: 'session.text.delta', data: { sessionID: SID, assistantMessageID: 'm1', ordinal: 0, delta: 'progress ' } };
                     }
-                    await never();
+                    await new Promise(() => {});
                 })();
             });
             const call = post(path, { ...body, stream });

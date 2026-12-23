@@ -388,6 +388,18 @@ function createIdleWatchdog() {
     };
 }
 
+/**
+ * Starts an interrupt and retains its promise until the continuation queue is released.
+ *
+ * @param {object} client OpenCode v2 client
+ * @param {object} turn Current turn
+ * @returns {Promise<void>} Bounded interrupt promise
+ */
+function interruptTurn(client, turn) {
+    turn.interrupting = interruptSession(client, turn.id);
+    return turn.interrupting;
+}
+
 /** Subscribe before submitting a prompt and yield only events from this attempt. */
 async function* readAttempt(client, turn, idle, disconnected) {
     const signals = [turn.signal, idle.signal].filter(Boolean);
@@ -397,7 +409,7 @@ async function* readAttempt(client, turn, idle, disconnected) {
         events = await openEventStream(client, attemptSignal);
     } catch (error) {
         if (turn.signal?.aborted) {
-            await interruptSession(client, turn.id);
+            await interruptTurn(client, turn);
             throw clientDisconnectError();
         }
         throw error;
@@ -413,7 +425,7 @@ async function* readAttempt(client, turn, idle, disconnected) {
             const failure = detectUpstreamFailure(event, turn.id, state);
             if (failure) {
                 const error = new UpstreamError(failure);
-                error.interrupted = interruptSession(client, turn.id);
+                error.interrupted = interruptTurn(client, turn);
                 idle.cancel();
                 throw error;
             }
@@ -443,7 +455,7 @@ export async function* streamPrompt(client, turn, reset) {
             const route = switching ? await Promise.race([switching, disconnected]) : null;
             if (route === CLIENT_DISCONNECTED || turn.signal?.aborted) {
                 recoveryStarted = true;
-                await interruptSession(client, turn.id);
+                await interruptTurn(client, turn);
                 throw clientDisconnectError();
             }
             if (turn.closed()) return;
@@ -452,7 +464,7 @@ export async function* streamPrompt(client, turn, reset) {
                 yield* readAttempt(client, turn, idle, disconnected);
                 if (!turn.closed()) {
                     recoveryStarted = true;
-                    interruptSession(client, turn.id);
+                    interruptTurn(client, turn);
                 }
                 completed = !turn.closed();
                 if (completed) idle.stop();
@@ -461,23 +473,23 @@ export async function* streamPrompt(client, turn, reset) {
                 idle.cancel();
                 if (error?.kind === 'client_disconnect' || turn.signal?.aborted) {
                     recoveryStarted = true;
-                    await interruptSession(client, turn.id);
+                    await interruptTurn(client, turn);
                     throw clientDisconnectError();
                 }
                 if (error?.kind === 'timeout') {
                     recoveryStarted = true;
-                    await interruptSession(client, turn.id);
+                    await interruptTurn(client, turn);
                     throw error;
                 }
                 if (!(error instanceof UpstreamError)) {
                     recoveryStarted = true;
-                    interruptSession(client, turn.id);
+                    interruptTurn(client, turn);
                     throw error;
                 }
                 if (error.kind !== 'rate_limit' || attempt || !warpEnabled() || !turn.canRetry() || turn.closed()) throw error;
 
                 recoveryStarted = true;
-                await (error.interrupted ?? interruptSession(client, turn.id));
+                await (error.interrupted ?? interruptTurn(client, turn));
                 if (activePrompts > 1 || turn.closed()) throw error;
                 const currentSwitch = switchToWarp(error.retryAfter);
                 switching = currentSwitch;
@@ -495,12 +507,13 @@ export async function* streamPrompt(client, turn, reset) {
     } finally {
         if (!completed) {
             idle?.cancel();
-            if (turn.signal?.aborted && !recoveryStarted) await interruptSession(client, turn.id);
+            if (turn.signal?.aborted && !recoveryStarted) await interruptTurn(client, turn);
         } else {
             idle?.stop();
         }
         turn.signal?.removeEventListener('abort', onDisconnect);
         activePrompts--;
+        if (turn.release) Promise.resolve(turn.interrupting).finally(turn.release);
     }
 }
 
