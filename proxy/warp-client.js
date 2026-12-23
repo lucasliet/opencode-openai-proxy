@@ -8,12 +8,13 @@ export function warpEnabled() {
 }
 
 /**
- * Asks warpd to rotate egress to a fresh WARP identity.
- * Never throws: returns { changed, oldIp, newIp, reason }.
+ * Asks warpd to move egress to WARP. `resetAfter` is the seconds until the rate limit
+ * resets, when known. Never throws: returns { changed, oldIp, newIp, reason }.
  */
-export async function switchToWarp() {
+export async function switchToWarp(resetAfter) {
     try {
-        const res = await fetch(`${CONTROL_URL()}/switch`, {
+        const query = resetAfter ? `?resetAfter=${resetAfter}` : '';
+        const res = await fetch(`${CONTROL_URL()}/switch${query}`, {
             method: 'POST',
             signal: AbortSignal.timeout(60_000)
         });
