@@ -231,6 +231,46 @@ describe('Proxy OpenAI API', () => {
         expect(res.text).toContain('data: [DONE]');
     });
 
+    test('POST /v1/responses preserves delta order in the final aggregated text', async () => {
+        const client = createOpencodeClient();
+        const sessionId = 'test-session-id';
+        const text = { id: 'ordered-text', messageID: 'assistant-message', sessionID: sessionId, type: 'text', text: '' };
+        const tool = {
+            id: 'ordered-tool',
+            messageID: 'assistant-message',
+            sessionID: sessionId,
+            type: 'tool',
+            tool: 'bash',
+            state: { status: 'running', input: {}, time: { start: 1 } }
+        };
+        client.event.subscribe.mockImplementationOnce(async () => ({
+            stream: (async function* () {
+                yield { type: 'server.connected', properties: {} };
+                yield { type: 'message.part.updated', properties: { part: text } };
+                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: text.id, field: 'text', delta: 'Before' } };
+                yield { type: 'message.part.updated', properties: { part: tool } };
+                yield { type: 'message.part.delta', properties: { sessionID: sessionId, messageID: 'assistant-message', partID: text.id, field: 'text', delta: 'After' } };
+                yield { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: sessionId, role: 'assistant', finish: 'stop' } } };
+            })()
+        }));
+
+        const res = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Hello', stream: true });
+
+        expect(res.statusCode).toEqual(200);
+        const completedLine = res.text.split('\n').find((line) => line.includes('"type":"response.completed"'));
+        const completed = JSON.parse(completedLine.slice('data: '.length));
+        const finalText = completed.response.output[0].content[0].text;
+        const before = finalText.indexOf('Before');
+        const toolIndex = finalText.indexOf('[tool: bash]');
+        const after = finalText.indexOf('After');
+        expect(before).toBeGreaterThanOrEqual(0);
+        expect(toolIndex).toBeGreaterThan(before);
+        expect(after).toBeGreaterThan(toolIndex);
+    });
+
     test('POST /v1/chat/completions should support multimodal content (images)', async () => {
         const res = await request(app)
             .post('/v1/chat/completions')
@@ -1013,8 +1053,27 @@ describe('Upstream failures (rate limits)', () => {
             if (partial) expect(res.text).toContain('lo');
             expect(res.text).not.toContain('HelHello');
             expect(res.text).toContain('data: [DONE]');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(false);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
             expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('streaming EOF preserves a length finish reason', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            client.session.prompt.mockImplementationOnce(async () => ({
+                data: {
+                    info: { finish: 'length' },
+                    parts: [{ id: 'eof-length', messageID: 'assistant-message', sessionID: SID, type: 'text', text: 'Truncated at EOF' }]
+                }
+            }));
+            client.event.subscribe.mockImplementationOnce(subscription([]));
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.text).toContain('Truncated at EOF');
+            expect(res.text).toContain('data: [DONE]');
+            if (path.endsWith('chat/completions')) expect(res.text).toContain('"finish_reason":"length"');
+            else expect(res.text).toContain('response.completed');
         });
 
         test('a zero idle timeout disables the watchdog', async () => {
@@ -1033,12 +1092,27 @@ describe('Upstream failures (rate limits)', () => {
             expect(client.session.abort).not.toHaveBeenCalled();
         });
 
+        test('a terminal SSE event cancels a pending fetch without aborting the completed session', async () => {
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce(subscription([
+                { type: 'message.updated', properties: { info: { id: 'assistant-message', sessionID: SID, role: 'assistant', finish: 'stop' } } }
+            ], async function* () { await never(); }));
+
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(res.text).toContain('data: [DONE]');
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
         test('streaming uses the progress watchdog fetch by default', async () => {
             const res = await post(path, { ...body, stream: true });
 
             expect(res.statusCode).toEqual(200);
             expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toEqual(expect.any(Function));
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(false);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).not.toHaveBeenCalled();
         });
 
         test('streaming with a zero idle timeout keeps the default fetch', async () => {
@@ -1076,7 +1150,8 @@ describe('Upstream failures (rate limits)', () => {
 
             expect(res.statusCode).toEqual(200);
             expect(res.text).toContain('progress');
-            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(false);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).not.toHaveBeenCalled();
         });
 
         test('streaming inactivity becomes an SSE error after keepalive', async () => {

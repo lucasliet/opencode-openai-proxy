@@ -818,6 +818,7 @@ app.post('/v1/responses', async (req, res) => {
 
             let completionText = '';
             let reasoningText = '';
+            let outputText = '';
             let insideReasoning = false;
             let startedEmitted = false;
             let keepaliveInterval;
@@ -894,6 +895,7 @@ app.post('/v1/responses', async (req, res) => {
                                     delta: '<think>\n'
                                 });
                                 reasoningText += '<think>\n';
+                                outputText += '<think>\n';
                                 insideReasoning = true;
                             }
 
@@ -905,6 +907,7 @@ app.post('/v1/responses', async (req, res) => {
                                 delta
                             });
                             reasoningText += delta;
+                            outputText += delta;
                         } else if (part.type === 'text') {
                             if (insideReasoning) {
                                 sendResponseSseEvent(res, {
@@ -915,6 +918,7 @@ app.post('/v1/responses', async (req, res) => {
                                     delta: '\n</think>\n\n'
                                 });
                                 reasoningText += '\n</think>\n\n';
+                                outputText += '\n</think>\n\n';
                                 insideReasoning = false;
                             }
 
@@ -926,6 +930,7 @@ app.post('/v1/responses', async (req, res) => {
                                 delta
                             });
                             completionText += delta;
+                            outputText += delta;
                         }
                     }
 
@@ -942,6 +947,7 @@ app.post('/v1/responses', async (req, res) => {
                                     delta: '\n</think>\n\n'
                                 });
                                 reasoningText += '\n</think>\n\n';
+                                outputText += '\n</think>\n\n';
                             }
 
                             const usage = buildResponsesUsage(fullPromptText, completionText, reasoningText);
@@ -955,7 +961,7 @@ app.post('/v1/responses', async (req, res) => {
                                     type: 'message',
                                     role: 'assistant',
                                     status: 'completed',
-                                    content: [{ type: 'output_text', text: `${reasoningText}${completionText}` }]
+                                    content: [{ type: 'output_text', text: outputText }]
                                 }
                             });
 
@@ -972,7 +978,7 @@ app.post('/v1/responses', async (req, res) => {
                                         type: 'message',
                                         role: 'assistant',
                                         status: 'completed',
-                                        content: [{ type: 'output_text', text: `${reasoningText}${completionText}` }]
+                                        content: [{ type: 'output_text', text: outputText }]
                                     }],
                                     usage,
                                     error: null

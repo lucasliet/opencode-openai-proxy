@@ -136,7 +136,7 @@ export function createStreamOutput(session) {
             if (part.type === 'tool' && shouldForward(part)) actions.push(...consumeTool(part));
             else actions.push(...consumePart(part, undefined));
         }
-        actions.push({ kind: 'done' });
+        actions.push({ kind: 'done', finish: result?.data?.info?.finish || 'stop' });
         return actions;
     }
 

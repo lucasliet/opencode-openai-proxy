@@ -464,11 +464,12 @@ export async function* streamPrompt(client, iterator, session, { fire, renew, ca
             await renew();
         }
     } finally {
-        if (!completed && signal?.aborted && !recoveryStarted) {
+        if (!completed) {
             idle?.cancel();
-            await abortSession(client, session.id);
+            if (signal?.aborted && !recoveryStarted) await abortSession(client, session.id);
+        } else {
+            idle?.stop();
         }
-        idle?.stop();
         signal?.removeEventListener('abort', onDisconnect);
         activePrompts -= 1;
     }
