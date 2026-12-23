@@ -2,6 +2,7 @@
 // into real HTTP errors, instead of letting a request hang while OpenCode
 // retries a rate limit in the background.
 
+import { Agent, fetch as undiciFetch } from 'undici';
 import { warpEnabled, switchToWarp } from './warp-client.js';
 
 const RATE_LIMIT_RE = /rate.?limit|too.?many.?requests|\b429\b|quota|usage (limit|exceeded)|free usage|exhaust/i;
@@ -15,10 +16,11 @@ const MAX_OTHER_RETRIES = Number(process.env.UPSTREAM_MAX_RETRIES ?? 3);
 const SUBSCRIBE_TIMEOUT_MS = 10_000;
 const ABORT_TIMEOUT_MS = 5_000;
 
-// Node's fetch gives up after 300s (issue #11), so an idle deadline cannot outlive it.
+// The default client times out after 300s; this is also the fallback after event EOF.
 const FETCH_TIMEOUT_MS = 300_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const FETCH_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+const promptDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 
 // Streaming responses start sending keepalives after this long. From then on the
 // HTTP status is already out, so a later failure can only be sent as an SSE event.
@@ -66,6 +68,46 @@ function eventSessionId(event) {
     const props = event?.properties;
     if (event?.type?.startsWith('session.') && props?.info?.id) return props.info.id;
     return props?.sessionID ?? props?.part?.sessionID ?? props?.info?.sessionID;
+}
+
+/**
+ * Reads the configured inactivity deadline used by non-streaming prompts.
+ *
+ * @returns {number} Deadline in milliseconds, or zero when disabled
+ */
+function configuredIdleTimeout() {
+    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS ?? DEFAULT_IDLE_TIMEOUT_MS);
+    return Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, FETCH_TIMEOUT_MS)
+        : 0;
+}
+
+/**
+ * Sends an SDK prompt request without the default absolute headers/body timeout.
+ * The global Request and npm undici Request classes differ, so the body stream is forwarded.
+ *
+ * @param {Request} request Request created by the OpenCode SDK
+ * @returns {Promise<Response>} OpenCode HTTP response
+ */
+function fetchPromptWithoutTimeout(request) {
+    return undiciFetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+        signal: request.signal,
+        dispatcher: promptDispatcher,
+        duplex: 'half'
+    });
+}
+
+/**
+ * Returns SDK options for a prompt bounded by session inactivity instead of total time.
+ * With the watchdog disabled, no override is applied and the default 300s timeout remains.
+ *
+ * @returns {{ fetch?: (request: Request) => Promise<Response> }} SDK request options
+ */
+export function watchedPromptFetchOptions() {
+    return configuredIdleTimeout() > 0 ? { fetch: fetchPromptWithoutTimeout } : {};
 }
 
 /** Per-request state: how many retries OpenCode reported and whether it already switched to WARP. */
@@ -296,28 +338,51 @@ export async function* streamPrompt(client, iterator, session, { fire, renew, ca
 
 /**
  * Creates a per-attempt deadline refreshed by events from the same session.
- * Defaults to 60s; zero, negative, and invalid values disable it.
+ * Defaults to 60s; zero, negative, and invalid values disable it. Event EOF
+ * replaces inactivity tracking with a 300s fallback for the prompt response.
  *
  * @param {boolean} eventsOpen Whether the event stream can still report progress
- * @returns {{ expired: Promise<never>, touch: () => void, stop: () => void }} Watchdog controls
+ * @returns {{ expired: Promise<never>, signal: AbortSignal, touch: () => void, fallback: () => void, stop: () => void, cancel: () => void }} Watchdog controls
  */
 function createIdleWatchdog(eventsOpen) {
-    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS ?? DEFAULT_IDLE_TIMEOUT_MS);
-    const ms = Number.isFinite(requested) && requested > 0
-        ? Math.min(requested, FETCH_TIMEOUT_MS)
-        : 0;
+    const ms = configuredIdleTimeout();
+    const controller = new AbortController();
     let timer;
-    const expired = new Promise((_, reject) => {
-        if (eventsOpen && ms > 0) {
-            timer = setTimeout(() => {
-                reject(upstreamTimeout(`Upstream timed out: no progress for ${ms} ms`));
-            }, ms);
-        }
-    });
+    let stopped = false;
+    let rejectExpired;
+    const expired = new Promise((_, reject) => { rejectExpired = reject; });
+    // Reject first so the client gets the 504 rather than the fetch AbortError.
+    const expire = (message) => {
+        rejectExpired(upstreamTimeout(message));
+        controller.abort();
+    };
+    if (ms > 0) {
+        timer = setTimeout(() => {
+            expire(eventsOpen
+                ? `Upstream timed out: no progress for ${ms} ms`
+                : 'Upstream timed out after the event stream closed');
+        }, eventsOpen ? ms : FETCH_TIMEOUT_MS);
+    }
     return {
         expired,
+        signal: controller.signal,
         touch: () => timer?.refresh(),
-        stop: () => clearTimeout(timer)
+        fallback: () => {
+            if (stopped) return;
+            clearTimeout(timer);
+            if (ms > 0) {
+                timer = setTimeout(() => expire('Upstream timed out after the event stream closed'), FETCH_TIMEOUT_MS);
+            }
+        },
+        stop: () => {
+            stopped = true;
+            clearTimeout(timer);
+        },
+        cancel: () => {
+            stopped = true;
+            clearTimeout(timer);
+            controller.abort();
+        }
     };
 }
 
@@ -326,7 +391,7 @@ function createIdleWatchdog(eventsOpen) {
  * events, and fails or switches to WARP as soon as a provider failure shows up.
  *
  * `session.id` may change when `renew()` runs before a retry.
- * `fire()` sends the prompt for `session.id` and returns the SDK promise.
+ * `fire(signal)` sends the prompt for `session.id` and returns the SDK promise.
  */
 export async function promptWithWatch(client, session, { fire, renew, canRetry }) {
     const state = createFailureState();
@@ -342,8 +407,8 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
                 const { value, done } = await events.iterator.next();
                 if (done) {
                     eventsOpen = false;
-                    idle.stop();
-                    return new Promise(() => {}); // stream ended: let the prompt decide
+                    idle.fallback();
+                    return new Promise(() => {}); // stream ended: only the prompt or fallback can finish
                 }
                 if (eventSessionId(value) === session.id) idle.touch();
                 const failure = detectUpstreamFailure(value, session.id, state);
@@ -359,8 +424,10 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
             if (switching) await switching;
             try {
                 idle = createIdleWatchdog(eventsOpen);
-                return await Promise.race([sendPrompt(fire), watch(), idle.expired]).finally(idle.stop);
+                const prompt = sendPrompt(() => fire(idle.signal));
+                return await Promise.race([prompt, watch(), idle.expired]).finally(idle.stop);
             } catch (err) {
+                idle.cancel();
                 if (!(err instanceof UpstreamError)) throw err;
                 await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent) });
                 await renew();

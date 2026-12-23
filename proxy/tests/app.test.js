@@ -613,6 +613,36 @@ describe('Upstream failures (rate limits)', () => {
             expect(client.session.abort).not.toHaveBeenCalled();
         });
 
+        test('an event failure cancels the pending prompt when the remote abort hangs', async () => {
+            client.session.prompt.mockImplementationOnce(never);
+            client.session.abort.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce(subscription([
+                apiError({ message: 'Bad gateway', statusCode: 502 })
+            ]));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(502);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).toHaveBeenCalled();
+        });
+
+        test('an event reader exception cancels the pending prompt', async () => {
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce(async () => ({
+                stream: (async function* () {
+                    yield connected;
+                    throw new Error('Event reader failed');
+                })()
+            }));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(500);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
         test('server heartbeats and other sessions do not hold a prompt open by default', async () => {
             delete process.env.UPSTREAM_IDLE_TIMEOUT_MS;
             shorten('setTimeout', 60_000, 20);
@@ -633,6 +663,8 @@ describe('Upstream failures (rate limits)', () => {
 
             expect(res.statusCode).toEqual(504);
             expect(res.body.error.message).toEqual('Upstream timed out: no progress for 60000 ms');
+            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toEqual(expect.any(Function));
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
             expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
         });
 
@@ -657,6 +689,7 @@ describe('Upstream failures (rate limits)', () => {
             const res = await post(path, body);
 
             expect(res.statusCode).toEqual(200);
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(false);
             expect(client.session.abort).not.toHaveBeenCalled();
         });
 
@@ -675,6 +708,20 @@ describe('Upstream failures (rate limits)', () => {
             expect(client.session.abort).not.toHaveBeenCalled();
         });
 
+        test('a closed event stream retains a fallback timeout', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            shorten('setTimeout', 300_000, 20);
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce(subscription([]));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(504);
+            expect(res.body.error.message).toEqual('Upstream timed out after the event stream closed');
+            expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+        });
+
         test('a zero idle timeout disables the watchdog', async () => {
             process.env.UPSTREAM_IDLE_TIMEOUT_MS = '0';
             shorten('setTimeout', 60_000, 20);
@@ -687,7 +734,15 @@ describe('Upstream failures (rate limits)', () => {
             const res = await post(path, body);
 
             expect(res.statusCode).toEqual(200);
+            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toBeUndefined();
             expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('streaming keeps the default fetch timeout', async () => {
+            const res = await post(path, { ...body, stream: true });
+
+            expect(res.statusCode).toEqual(200);
+            expect(client.session.prompt.mock.calls.at(-1)[0].fetch).toBeUndefined();
         });
 
         test('an excessive idle timeout is capped instead of overflowing', async () => {
@@ -776,6 +831,9 @@ describe('Upstream failures (rate limits)', () => {
             expect(res.statusCode).toEqual(200);
             expect(res.body.choices[0].message.content).toEqual('Recovered');
             expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+            const attempts = client.session.prompt.mock.calls.slice(-2);
+            expect(attempts[0][0].signal.aborted).toBe(true);
+            expect(attempts[1][0].signal.aborted).toBe(false);
         });
 
         test('returns the 429 when the new identity does not change the IP', async () => {

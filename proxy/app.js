@@ -10,7 +10,8 @@ import {
     openEventStream,
     promptWithWatch,
     sendUpstreamError,
-    streamPrompt
+    streamPrompt,
+    watchedPromptFetchOptions
 } from './upstream.js';
 
 const app = express();
@@ -374,7 +375,12 @@ app.post('/v1/chat/completions', async (req, res) => {
              system: systemPrompt.trim(),
              parts: allParts
          };
-         const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+         const firePrompt = (watched = false, signal) => client.session.prompt({
+             path: { id: sessionId },
+             body: promptBody,
+             ...(watched ? watchedPromptFetchOptions() : {}),
+             ...(signal ? { signal } : {})
+         });
          // A retry after switching to WARP starts a fresh session so the failed prompt is not duplicated.
          const session = { get id() { return sessionId; } };
          const renewSession = async () => {
@@ -578,7 +584,7 @@ app.post('/v1/chat/completions', async (req, res) => {
          } else {
              // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
              const responseRes = await promptWithWatch(client, session, {
-                 fire: firePrompt,
+                 fire: (signal) => firePrompt(true, signal),
                  renew: renewSession,
                  canRetry: () => !res.destroyed
              });
@@ -753,7 +759,12 @@ app.post('/v1/responses', async (req, res) => {
             system: systemPrompt,
             parts: allParts
         };
-        const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+        const firePrompt = (watched = false, signal) => client.session.prompt({
+            path: { id: sessionId },
+            body: promptBody,
+            ...(watched ? watchedPromptFetchOptions() : {}),
+            ...(signal ? { signal } : {})
+        });
         // After switching to WARP, a fresh session avoids duplicating the failed prompt.
         // A previous_response_id session holds context, so those requests are never retried.
         const session = { get id() { return sessionId; } };
@@ -979,7 +990,7 @@ app.post('/v1/responses', async (req, res) => {
         }
 
         const responseRes = await promptWithWatch(client, session, {
-            fire: firePrompt,
+            fire: (signal) => firePrompt(true, signal),
             renew: renewSession,
             canRetry: () => !previousState && !res.destroyed
         });
