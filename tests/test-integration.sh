@@ -15,7 +15,8 @@ docker build -t "$IMAGE_NAME" .
 # 2. Run
 echo "2. Starting container..."
 docker run -d --name "$CONTAINER_NAME" \
-  -e OPENCODE_SERVER_PASSWORD="$PASSWORD" \
+  -e OPENCODE_SERVER_PASSWORD="unused-legacy-password" \
+  -e OPENCODE_PASSWORD="$PASSWORD" \
   -p 4096:4096 \
   -p 4097:4097 \
   "$IMAGE_NAME"

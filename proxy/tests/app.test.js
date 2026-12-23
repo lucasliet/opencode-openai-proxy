@@ -186,7 +186,7 @@ describe('Proxy OpenAI API', () => {
         }));
     });
 
-    test('should prefer OPENCODE_SERVER_PASSWORD when both password variables are set', async () => {
+    test('should prefer OPENCODE_PASSWORD when both password variables are set', async () => {
         // Given
         process.env.OPENCODE_SERVER_PASSWORD = 'server-password';
         process.env.OPENCODE_PASSWORD = 'other-password';
@@ -194,10 +194,14 @@ describe('Proxy OpenAI API', () => {
         // When
         const res = await request(app)
             .get('/v1/models')
+            .set('Authorization', 'Bearer other-password');
+        const legacy = await request(app)
+            .get('/v1/models')
             .set('Authorization', 'Bearer server-password');
 
         // Then
         expect(res.statusCode).toEqual(200);
+        expect(legacy.statusCode).toEqual(401);
     });
 
     test('GET /v1/models should return OpenAI-compatible model list', async () => {
@@ -780,6 +784,66 @@ describe('Proxy OpenAI API', () => {
         expect(bResult.statusCode).toEqual(200);
         expect(bResult.body.output_text).toContain('B-OUT');
         expect(order).toEqual(['interrupt-start', 'interrupt-end', 'b-prompt']);
+    });
+
+    test.each(['reject', 'false'])('POST /v1/responses rejects reuse when interruption is not confirmed (%s)', async (outcome) => {
+        // Given
+        const sessionId = `interrupt-${outcome}-session`;
+        client.session.create.mockResolvedValueOnce({ id: sessionId });
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield { type: 'session.text.delta', data: { sessionID: sessionId, assistantMessageID: 'm1', ordinal: 0, delta: 'Base answer' } };
+            yield { type: 'session.execution.succeeded', data: { sessionID: sessionId } };
+        })());
+        const base = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ model: 'opencode/big-pickle', input: 'Base' });
+        if (outcome === 'reject') {
+            client.session.interrupt.mockImplementationOnce(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                throw new Error('Interrupt timed out');
+            });
+        } else {
+            client.session.interrupt.mockImplementationOnce(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                return { interrupted: false };
+            });
+        }
+        client.event.subscribe.mockImplementationOnce(() => (async function* () {
+            yield { type: 'server.connected', data: {} };
+            yield {
+                type: 'session.retry.scheduled',
+                data: { sessionID: sessionId, assistantMessageID: 'm1', attempt: 1, error: { status: 429, message: 'Rate limited', retryAfterMs: 1000 } }
+            };
+        })());
+        const first = request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'A continuation' })
+            .then((res) => res);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const promptCalls = client.session.prompt.mock.calls.length;
+        const subscriptions = client.event.subscribe.mock.calls.length;
+        const modelCalls = client.session.switchModel.mock.calls.length;
+        const putCalls = client.experimental.session.instructions.entry.put.mock.calls.length;
+        const removeCalls = client.experimental.session.instructions.entry.remove.mock.calls.length;
+
+        // When
+        const res = await request(app)
+            .post('/v1/responses')
+            .set('Authorization', 'Bearer test-password')
+            .send({ previous_response_id: base.body.id, input: 'Unsafe continuation' });
+
+        // Then
+        expect((await first).statusCode).toEqual(429);
+        expect(res.statusCode).toEqual(502);
+        expect(res.body.error.message).toContain('interruption was not confirmed');
+        expect(client.session.prompt).toHaveBeenCalledTimes(promptCalls);
+        expect(client.event.subscribe).toHaveBeenCalledTimes(subscriptions);
+        expect(client.session.switchModel).toHaveBeenCalledTimes(modelCalls);
+        expect(client.experimental.session.instructions.entry.put).toHaveBeenCalledTimes(putCalls);
+        expect(client.experimental.session.instructions.entry.remove).toHaveBeenCalledTimes(removeCalls);
     });
 
     test('POST /v1/responses replaces instructions per continuation and clears them when omitted', async () => {

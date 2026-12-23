@@ -24,6 +24,7 @@ Use the provided [`docker-compose.yml`](./docker-compose.yml) to spin up the ser
    ```env
    OPENCODE_SERVER_PASSWORD=your_secret_password
    ```
+   For OpenCode v2, `OPENCODE_PASSWORD` takes precedence when both variables are set; `OPENCODE_SERVER_PASSWORD` remains the legacy fallback.
 
 2. Start the container:
    ```bash

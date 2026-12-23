@@ -294,11 +294,15 @@ export function detectUpstreamFailure(event, sessionId, state) {
 let activePrompts = 0;
 let switching = null;
 
-/** Stop the server retry loop for a failed session, returning its bounded interrupt promise. */
+/** Stop the server retry loop and return whether interruption was confirmed. */
 export function interruptSession(client, sessionId) {
     return client.session
         .interrupt({ sessionID: sessionId }, { signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
-        .catch((err) => console.warn('Failed to interrupt session:', err.message));
+        .then((result) => result?.interrupted === true)
+        .catch((err) => {
+            console.warn('Failed to interrupt session:', err.message);
+            return false;
+        });
 }
 
 /**
@@ -513,7 +517,13 @@ export async function* streamPrompt(client, turn, reset) {
         }
         turn.signal?.removeEventListener('abort', onDisconnect);
         activePrompts--;
-        if (turn.release) Promise.resolve(turn.interrupting).finally(turn.release);
+        if (turn.release) {
+            Promise.resolve(turn.interrupting)
+                .then((confirmed) => {
+                    if (confirmed === false) turn.onInterruptFailed?.();
+                })
+                .finally(turn.release);
+        }
     }
 }
 

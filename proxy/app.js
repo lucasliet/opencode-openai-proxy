@@ -23,6 +23,7 @@ const DEFAULT_MODEL_CREATED_UNIX = 1704067200;
 const RESPONSE_STATE_TTL_MS = 30 * 60 * 1000;
 const responseState = new Map();
 const sessionTurns = new Map();
+const blockedSessions = new Set();
 
 app.use(cors());
 app.use(bodyParser.json({ limit: '50mb' }));
@@ -43,7 +44,7 @@ setInterval(() => {
  * @returns {string | undefined} Configured server password, if set
  */
 function getServerPassword() {
-    return process.env.OPENCODE_SERVER_PASSWORD || process.env.OPENCODE_PASSWORD;
+    return process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD;
 }
 
 /**
@@ -304,6 +305,13 @@ async function prepareSession(client, { existingSessionId, providerId, modelId, 
  */
 async function acquireSessionTurn(sessionId, signal) {
     if (!sessionId) return () => {};
+    if (blockedSessions.has(sessionId)) {
+        throw new UpstreamError({
+            status: 502,
+            kind: 'upstream',
+            message: 'Session cannot be continued because its previous interruption was not confirmed'
+        });
+    }
     const previous = sessionTurns.get(sessionId) || Promise.resolve();
     let releaseCurrent;
     const current = new Promise((resolve) => { releaseCurrent = resolve; });
@@ -326,6 +334,14 @@ async function acquireSessionTurn(sessionId, signal) {
         if (abandoned === true || signal.aborted) {
             previous.then(release, release);
             throw new UpstreamError({ status: 499, kind: 'client_disconnect', message: 'Client disconnected' });
+        }
+        if (blockedSessions.has(sessionId)) {
+            release();
+            throw new UpstreamError({
+                status: 502,
+                kind: 'upstream',
+                message: 'Session cannot be continued because its previous interruption was not confirmed'
+            });
         }
         return release;
     } finally {
@@ -350,6 +366,7 @@ async function prepareTurn(client, res, { fullPromptText, files, ...options }) {
             id: await prepareSession(client, { ...options, signal: disconnect.signal }),
             signal: disconnect.signal,
             release,
+            onInterruptFailed: () => blockedSessions.add(options.existingSessionId),
             closed: () => disconnect.signal.aborted || res.destroyed,
             canRetry: () => !options.existingSessionId && !disconnect.signal.aborted && !res.headersSent,
             renew: async () => {

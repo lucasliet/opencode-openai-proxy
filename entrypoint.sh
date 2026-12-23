@@ -29,7 +29,7 @@ chown -R node:node /home/node/project
 
 check_opencode_ready() {
     local internal_port="${OPENCODE_SERVER_PORT:-4097}"
-    local server_password="${OPENCODE_SERVER_PASSWORD:-$OPENCODE_PASSWORD}"
+    local server_password="${OPENCODE_PASSWORD:-$OPENCODE_SERVER_PASSWORD}"
     local info_url="http://127.0.0.1:${internal_port}/api/info"
 
     if [ -n "$server_password" ]; then
