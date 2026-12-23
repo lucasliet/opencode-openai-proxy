@@ -76,7 +76,7 @@ curl http://localhost:4096/v1/chat/completions \
 ```
 
 ### Streaming Example (SSE)
-Simply add `"stream": true` to the payload and the proxy will send data word by word.
+Simply add `"stream": true` to the payload and the proxy will send data word by word. Text and reasoning are streamed incrementally, including support for current `message.part.delta` events and legacy inline deltas. Tool lifecycle updates appear inside `<think>` as concise `[tool: name] status` messages with a sanitized title or error; raw tool input and output bodies are not exposed.
 
 ### Responses API Example (Non-Streaming)
 ```bash
@@ -116,13 +116,13 @@ Streaming requests can get a real error status only until the stream starts: at 
 
 When the default HTTP client times out after 300 seconds, the proxy returns a `504` and aborts the OpenCode session instead of returning a generic `500` and leaving the session running. If a streaming response has already started, the timeout is sent as a final SSE error event.
 
-By default, non-streaming requests also fail after `60000` ms without session progress. Set `UPSTREAM_IDLE_TIMEOUT_MS` to change this limit, or to `0` to disable it:
+By default, streaming and non-streaming requests fail after `60000` ms without session progress. Set `UPSTREAM_IDLE_TIMEOUT_MS` to change this limit, or to `0` to disable it:
 
 ```bash
 docker run -e UPSTREAM_IDLE_TIMEOUT_MS=120000 ...
 ```
 
-Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, non-streaming prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies. If the HTTP client disconnects before a non-streaming response completes, the proxy cancels the prompt fetch and aborts the OpenCode session.
+Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies. If the HTTP client disconnects before a response completes, the proxy cancels the prompt fetch and aborts the OpenCode session.
 
 ## 🧪 Automated Tests
 

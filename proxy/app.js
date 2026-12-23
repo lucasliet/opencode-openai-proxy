@@ -4,9 +4,11 @@ import bodyParser from 'body-parser';
 import cors from 'cors';
 import axios from 'axios';
 import { createOpencodeClient } from '@opencode-ai/sdk';
+import { createStreamOutput } from './stream-output.js';
 import {
     UpstreamError,
     KEEPALIVE_MS,
+    abortSession,
     createSession,
     openEventStream,
     promptWithWatch,
@@ -88,6 +90,23 @@ function watchClientDisconnect(res) {
     return {
         signal: controller.signal,
         stop: () => res.off('close', onClose)
+    };
+}
+
+/**
+ * Adapts a normalized output action to the event shape consumed by the SSE formatters.
+ *
+ * @param {{ kind: string, text?: string }} action Normalized output action
+ * @param {string} sessionId Current OpenCode session ID
+ * @returns {object} Legacy-compatible stream event
+ */
+function toStreamEvent(action, sessionId) {
+    if (action.kind === 'done') {
+        return { type: 'message.updated', properties: { info: { sessionID: sessionId, finish: action.finish || 'stop' } } };
+    }
+    return {
+        type: 'message.part.updated',
+        properties: { part: { sessionID: sessionId, type: action.kind }, delta: action.text }
     };
 }
 
@@ -415,11 +434,12 @@ app.post('/v1/chat/completions', async (req, res) => {
              let hasStartedStreaming = false;
              let keepaliveInterval;
              let events;
+             const output = createStreamOutput(session);
              res.on('close', () => events?.close());
 
              try {
                  // 3. Subscribe to real-time events (SSE) and wait for the connection
-                 events = await openEventStream(client);
+                 events = await openEventStream(client, disconnect.signal);
 
                  // Keepalive interval
                  keepaliveInterval = setInterval(() => {
@@ -431,14 +451,15 @@ app.post('/v1/chat/completions', async (req, res) => {
                  // Process events
                  // 4. Send the prompt and read its events (provider failures surface here)
                  const attempts = streamPrompt(client, events.iterator, session, {
-                     fire: firePrompt,
+                     fire: (signal) => firePrompt(true, signal),
                      renew: renewSession,
-                     canRetry: () => !res.destroyed && !hasStartedStreaming
+                     canRetry: () => !res.destroyed && !hasStartedStreaming,
+                     signal: disconnect.signal
                  });
-                 for await (const event of attempts) {
-                     if (res.destroyed) break;
-
-                     const eventData = event;
+                 attemptLoop: for await (const event of attempts) {
+                     for (const action of output.consume(event)) {
+                         const eventData = toStreamEvent(action, sessionId);
+                         if (res.destroyed) break attemptLoop;
 
                      // Filter for our session
                      if (eventData.type === 'message.part.updated') {
@@ -520,7 +541,7 @@ app.post('/v1/chat/completions', async (req, res) => {
                      if (eventData.type === 'message.updated') {
                          const messageInfo = eventData.properties?.info;
                          
-                         if (messageInfo?.sessionID === sessionId && messageInfo?.finish === 'stop') {
+                         if (messageInfo?.sessionID === sessionId && messageInfo?.finish) {
                              // Close reasoning tag if still open
                              if (insideReasoning) {
                                  res.write(`data: ${JSON.stringify({
@@ -555,7 +576,7 @@ app.post('/v1/chat/completions', async (req, res) => {
                                  choices: [{
                                      index: 0,
                                      delta: {},
-                                     finish_reason: 'stop'
+                                     finish_reason: messageInfo.finish
                                  }],
                                  usage
                              };
@@ -566,14 +587,18 @@ app.post('/v1/chat/completions', async (req, res) => {
                              res.write('data: [DONE]\n\n');
                              clearInterval(keepaliveInterval);
                              res.end();
-                             break;
+                             break attemptLoop;
                          }
                      }
+                 }
                  }
 
                  clearInterval(keepaliveInterval);
              } catch (streamError) {
                  clearInterval(keepaliveInterval);
+                 if (disconnect.signal.aborted && streamError.kind !== 'client_disconnect') {
+                     await abortSession(client, sessionId);
+                 }
                  if (streamError instanceof UpstreamError) {
                      console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
                      sendUpstreamError(res, streamError);
@@ -828,10 +853,11 @@ app.post('/v1/responses', async (req, res) => {
             };
 
             let events;
+            const output = createStreamOutput(session);
             res.on('close', () => events?.close());
 
             try {
-                events = await openEventStream(client);
+                events = await openEventStream(client, disconnect.signal);
 
                 keepaliveInterval = setInterval(() => {
                     if (!res.destroyed) {
@@ -841,14 +867,15 @@ app.post('/v1/responses', async (req, res) => {
                 }, KEEPALIVE_MS);
 
                 const attempts = streamPrompt(client, events.iterator, session, {
-                    fire: firePrompt,
+                    fire: (signal) => firePrompt(true, signal),
                     renew: renewSession,
-                    canRetry: () => !previousState && !res.destroyed && !completionText && !reasoningText
+                    canRetry: () => !previousState && !res.destroyed && !completionText && !reasoningText,
+                    signal: disconnect.signal
                 });
-                for await (const event of attempts) {
-                    if (res.destroyed) {
-                        break;
-                    }
+                attemptLoop: for await (const attemptEvent of attempts) {
+                    for (const action of output.consume(attemptEvent)) {
+                        const event = toStreamEvent(action, sessionId);
+                        if (res.destroyed) break attemptLoop;
 
                     if (event.type === 'message.part.updated') {
                         const { part, delta } = event.properties;
@@ -904,7 +931,7 @@ app.post('/v1/responses', async (req, res) => {
 
                     if (event.type === 'message.updated') {
                         const messageInfo = event.properties?.info;
-                        if (messageInfo?.sessionID === sessionId && messageInfo?.finish === 'stop') {
+                        if (messageInfo?.sessionID === sessionId && messageInfo?.finish) {
                             emitStarted();
                             if (insideReasoning) {
                                 sendResponseSseEvent(res, {
@@ -964,14 +991,18 @@ app.post('/v1/responses', async (req, res) => {
                             res.write('data: [DONE]\n\n');
                             clearInterval(keepaliveInterval);
                             res.end();
-                            break;
+                            break attemptLoop;
                         }
                     }
+                }
                 }
 
                 clearInterval(keepaliveInterval);
             } catch (streamError) {
                 clearInterval(keepaliveInterval);
+                if (disconnect.signal.aborted && streamError.kind !== 'client_disconnect') {
+                    await abortSession(client, sessionId);
+                }
                 if (streamError instanceof UpstreamError) {
                     console.warn(`Upstream ${streamError.status}: ${streamError.message}`);
                     sendUpstreamError(res, streamError, {
