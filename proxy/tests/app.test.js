@@ -378,6 +378,9 @@ describe('Upstream failures (rate limits)', () => {
         type: 'session.error',
         properties: { sessionID: SID, error: { name: 'APIError', data } }
     });
+    const fetchFailure = (code) => new TypeError('fetch failed', {
+        cause: Object.assign(new Error('Upstream connection failed'), { code })
+    });
     // Runs timers of exactly `from` ms after `to` ms instead.
     const shorten = (name, from, to) => {
         const real = global[name];
@@ -582,6 +585,105 @@ describe('Upstream failures (rate limits)', () => {
 
             expect(res.statusCode).toEqual(500);
             expect(res.body.error.message).toEqual('boom');
+        });
+
+        test.each([
+            ['UND_ERR_HEADERS_TIMEOUT', false],
+            ['UND_ERR_HEADERS_TIMEOUT', true],
+            ['UND_ERR_BODY_TIMEOUT', false]
+        ])('a %s prompt timeout returns 504 and aborts (stream: %s)', async (code, stream) => {
+            client.session.prompt.mockRejectedValueOnce(fetchFailure(code));
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            const res = await post(path, { ...body, stream });
+
+            expect(res.statusCode).toEqual(504);
+            expect(res.body.error.message).toEqual('Upstream timed out before the response was ready');
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+        });
+
+        test('other fetch failures keep the existing 500 without aborting', async () => {
+            client.session.prompt.mockRejectedValueOnce(fetchFailure('UND_ERR_SOCKET'));
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(500);
+            expect(res.body.error.message).toEqual('Internal Proxy Error');
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('server heartbeats and other sessions do not hold a prompt open', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            shorten('setTimeout', 10_000, 20);
+            client.session.prompt.mockImplementationOnce(async () => {
+                await sleep(50);
+                return { data: { parts: [{ type: 'text', text: 'Should not win the race' }] } };
+            });
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
+                for (let i = 0; i < 12; i++) {
+                    await sleep(5);
+                    yield { type: 'server.heartbeat', properties: {} };
+                    yield { type: 'session.updated', properties: { info: { id: 'another-session-id' } } };
+                }
+                await never();
+            }));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(504);
+            expect(res.body.error.message).toEqual('Upstream timed out: no progress for 10000 ms');
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+        });
+
+        test.each(['message.part.delta', 'session.updated'])('%s session progress keeps a slow prompt alive', async (eventType) => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            shorten('setTimeout', 10_000, 20);
+            client.session.prompt.mockImplementationOnce(async () => {
+                await sleep(65);
+                return { data: { parts: [{ type: 'text', text: 'Slow but healthy' }] } };
+            });
+            const properties = eventType === 'session.updated'
+                ? { info: { id: SID } }
+                : { sessionID: SID, messageID: 'message-id', partID: 'part-id', field: 'text', delta: 'progress' };
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () {
+                for (let i = 0; i < 5; i++) {
+                    await sleep(15);
+                    yield { type: eventType, properties };
+                }
+                await never();
+            }));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(200);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('a closed event stream lets the prompt finish without an idle timeout', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
+            shorten('setTimeout', 10_000, 20);
+            client.session.prompt.mockImplementationOnce(async () => {
+                await sleep(40);
+                return { data: { parts: [{ type: 'text', text: 'Finished after EOF' }] } };
+            });
+            client.event.subscribe.mockImplementationOnce(subscription([]));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(200);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('an excessive idle timeout is capped instead of overflowing', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '9999999999';
+            const timeoutSpy = jest.spyOn(global, 'setTimeout');
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(200);
+            expect(timeoutSpy).toHaveBeenCalledWith(expect.any(Function), 300_000);
+            expect(timeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 9_999_999_999);
         });
 
         test('an abort that never settles does not delay the error', async () => {

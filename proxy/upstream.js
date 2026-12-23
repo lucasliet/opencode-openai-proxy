@@ -15,6 +15,10 @@ const MAX_OTHER_RETRIES = Number(process.env.UPSTREAM_MAX_RETRIES ?? 3);
 const SUBSCRIBE_TIMEOUT_MS = 10_000;
 const ABORT_TIMEOUT_MS = 5_000;
 
+// Node's fetch gives up after 300s (issue #11), so an idle deadline cannot outlive it.
+const FETCH_TIMEOUT_MS = 300_000;
+const FETCH_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+
 // Streaming responses start sending keepalives after this long. From then on the
 // HTTP status is already out, so a later failure can only be sent as an SSE event.
 export const KEEPALIVE_MS = 15_000;
@@ -38,6 +42,29 @@ export class UpstreamError extends Error {
             }
         };
     }
+}
+
+/**
+ * Builds the gateway timeout returned when OpenCode does not answer in time.
+ *
+ * @param {string} message Human-readable timeout reason
+ * @returns {UpstreamError} Timeout failure to send to the client
+ */
+function upstreamTimeout(message) {
+    return new UpstreamError({ status: 504, kind: 'timeout', message });
+}
+
+/**
+ * Returns the session associated with an OpenCode event, if any.
+ * Session lifecycle events use info.id; heartbeats have no match.
+ *
+ * @param {object | undefined} event OpenCode event
+ * @returns {string | undefined} Session ID carried by the event
+ */
+function eventSessionId(event) {
+    const props = event?.properties;
+    if (event?.type?.startsWith('session.') && props?.info?.id) return props.info.id;
+    return props?.sessionID ?? props?.part?.sessionID ?? props?.info?.sessionID;
 }
 
 /** Per-request state: how many retries OpenCode reported and whether it already switched to WARP. */
@@ -114,8 +141,8 @@ let switching = null;
  * re-sends the prompt) or throws an UpstreamError.
  *
  * `fromEvent` means OpenCode reported it on the event stream and may still be retrying,
- * so the session is aborted. The abort is only awaited before a switch, so it cannot
- * delay an error response.
+ * so the session is aborted. Local timeouts also leave a session running and are aborted.
+ * The abort is only awaited before a switch, so it cannot delay an error response.
  */
 export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true } = {}) {
     const retry = failure.kind === 'rate_limit' && warpEnabled() && !state.switched && canRetry();
@@ -126,7 +153,7 @@ export async function recoverOrThrow(client, sessionId, failure, state, { canRet
         .catch((err) => warn(err.message));
 
     if (!retry) {
-        if (fromEvent) abort();
+        if (fromEvent || failure.kind === 'timeout') abort();
         throw new UpstreamError(failure);
     }
 
@@ -201,7 +228,8 @@ export async function openEventStream(client) {
 
 /**
  * Sends the prompt. The SDK resolves HTTP errors instead of throwing, so both those
- * and an error on the returned message are turned into an UpstreamError.
+ * and an error on the returned message are turned into an UpstreamError. Fetch timeouts
+ * are mapped to a 504; other network errors keep their existing handling.
  */
 export function sendPrompt(fire) {
     return fire().then((result) => {
@@ -211,6 +239,11 @@ export function sendPrompt(fire) {
             : result?.data?.info?.error);
         if (failure) throw new UpstreamError(failure);
         return result;
+    }, (err) => {
+        if (FETCH_TIMEOUT_CODES.has(err?.cause?.code)) {
+            throw upstreamTimeout('Upstream timed out before the response was ready');
+        }
+        throw err;
     });
 }
 
@@ -261,6 +294,33 @@ export async function* streamPrompt(client, iterator, session, { fire, renew, ca
 }
 
 /**
+ * Creates a per-attempt deadline refreshed by events from the same session.
+ * Unset, invalid, and non-positive UPSTREAM_IDLE_TIMEOUT_MS values disable it.
+ *
+ * @param {boolean} eventsOpen Whether the event stream can still report progress
+ * @returns {{ expired: Promise<never>, touch: () => void, stop: () => void }} Watchdog controls
+ */
+function createIdleWatchdog(eventsOpen) {
+    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS);
+    const ms = Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, FETCH_TIMEOUT_MS)
+        : 0;
+    let timer;
+    const expired = new Promise((_, reject) => {
+        if (eventsOpen && ms > 0) {
+            timer = setTimeout(() => {
+                reject(upstreamTimeout(`Upstream timed out: no progress for ${ms} ms`));
+            }, ms);
+        }
+    });
+    return {
+        expired,
+        touch: () => timer?.refresh(),
+        stop: () => clearTimeout(timer)
+    };
+}
+
+/**
  * Non-streaming prompt that does not hang: runs the prompt while watching OpenCode
  * events, and fails or switches to WARP as soon as a provider failure shows up.
  *
@@ -273,11 +333,18 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
 
     // One reader at a time, so a leftover read never swallows events from a retry.
     let pending = null;
+    let idle;
+    let eventsOpen = true;
     const watch = () => {
         pending ??= (async () => {
             for (;;) {
                 const { value, done } = await events.iterator.next();
-                if (done) return new Promise(() => {}); // stream ended: let the prompt decide
+                if (done) {
+                    eventsOpen = false;
+                    idle.stop();
+                    return new Promise(() => {}); // stream ended: let the prompt decide
+                }
+                if (eventSessionId(value) === session.id) idle.touch();
                 const failure = detectUpstreamFailure(value, session.id, state);
                 if (failure) throw Object.assign(new UpstreamError(failure), { fromEvent: true });
             }
@@ -290,7 +357,8 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
         for (;;) {
             if (switching) await switching;
             try {
-                return await Promise.race([sendPrompt(fire), watch()]);
+                idle = createIdleWatchdog(eventsOpen);
+                return await Promise.race([sendPrompt(fire), watch(), idle.expired]).finally(idle.stop);
             } catch (err) {
                 if (!(err instanceof UpstreamError)) throw err;
                 await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent) });
@@ -298,6 +366,7 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
             }
         }
     } finally {
+        idle?.stop();
         activePrompts -= 1;
         events.close();
     }
