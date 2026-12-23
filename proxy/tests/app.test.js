@@ -78,6 +78,7 @@ jest.unstable_mockModule('@opencode-ai/sdk', () => {
 
 const { default: app } = await import('../app.js');
 const { createOpencodeClient } = await import('@opencode-ai/sdk');
+const { createSession } = await import('../upstream.js');
 
 describe('Proxy OpenAI API', () => {
     const originalEnv = process.env;
@@ -412,13 +413,35 @@ describe('Upstream failures (rate limits)', () => {
     beforeEach(() => {
         process.env = { ...originalEnv, OPENCODE_SERVER_PASSWORD: 'test-password' };
         client = createOpencodeClient();
+        client.session.prompt.mockClear();
         client.session.abort.mockClear();
+        client.session.create.mockClear();
+        client.event.subscribe.mockClear();
         warp.warpEnabled.mockReset().mockReturnValue(false);
         warp.switchToWarp.mockReset().mockResolvedValue({ changed: false, reason: 'mock' });
     });
 
     afterAll(() => {
         process.env = originalEnv;
+    });
+
+    test('createSession aborts an ID completed as the client disconnects', async () => {
+        const controller = new AbortController();
+        const fakeClient = {
+            session: {
+                create: jest.fn(async () => ({ data: { id: 'late-session-id' } })),
+                abort: jest.fn(async () => ({}))
+            }
+        };
+        const pending = createSession(fakeClient, controller.signal);
+        Promise.resolve().then(() => controller.abort());
+
+        await expect(pending).rejects.toMatchObject({ kind: 'client_disconnect' });
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(fakeClient.session.abort).toHaveBeenCalledWith(expect.objectContaining({
+            path: { id: 'late-session-id' }
+        }));
     });
 
     test('OpenCode free-tier limit message is treated as a rate limit', async () => {
@@ -641,6 +664,120 @@ describe('Upstream failures (rate limits)', () => {
             expect(res.statusCode).toEqual(500);
             expect(client.session.prompt.mock.calls.at(-1)[0].signal.aborted).toBe(true);
             expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test.each(['session.create', 'event.subscribe'])('a client disconnect during %s prevents a prompt from starting', async (stage) => {
+            let eventSignal;
+            if (stage === 'session.create') {
+                client.session.create.mockImplementationOnce(async () => {
+                    await sleep(50);
+                    return { data: { id: SID } };
+                });
+            } else {
+                client.event.subscribe.mockImplementationOnce((options) => {
+                    eventSignal = options.signal;
+                    return { stream: (async function* () { await never(); })() };
+                });
+            }
+            const call = post(path, body);
+            const pending = call.then(
+                (res) => ({ res }),
+                (error) => ({ error })
+            );
+            for (let i = 0; i < 20; i++) {
+                if (stage === 'event.subscribe' && eventSignal) break;
+                if (stage === 'session.create' && client.session.create.mock.calls.length > 0) break;
+                await sleep(5);
+            }
+
+            call.abort();
+            const { error } = await pending;
+            expect(error).toBeDefined();
+            await new Promise((resolve) => call.app.close(resolve));
+            const createOptions = client.session.create.mock.calls.at(-1)[0];
+            for (let i = 0; i < 20 && !createOptions.signal.aborted; i++) await sleep(5);
+            expect(createOptions.signal.aborted).toBe(true);
+            expect(client.session.prompt).not.toHaveBeenCalled();
+            await sleep(70);
+
+            expect(client.session.prompt).not.toHaveBeenCalled();
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+            if (stage === 'event.subscribe') expect(eventSignal.aborted).toBe(true);
+        });
+
+        test('a client disconnect cancels the prompt despite regular progress', async () => {
+            let eventSignal;
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce((options) => {
+                eventSignal = options.signal;
+                return subscription([], async function* () {
+                    for (let i = 0; i < 20; i++) {
+                        await sleep(5);
+                        yield {
+                            type: 'message.part.delta',
+                            properties: { sessionID: SID, messageID: 'message-id', partID: 'part-id', field: 'text', delta: 'progress' }
+                        };
+                    }
+                    await never();
+                })();
+            });
+            const call = post(path, body);
+            const pending = call.then(
+                (res) => ({ res }),
+                (error) => ({ error })
+            );
+            for (let i = 0; i < 20 && (!eventSignal || client.session.prompt.mock.calls.length === 0); i++) {
+                await sleep(5);
+            }
+            const promptOptions = client.session.prompt.mock.calls.at(-1)[0];
+            expect(promptOptions).toBeDefined();
+            expect(eventSignal).toBeDefined();
+
+            call.abort();
+            const { error } = await pending;
+            expect(error).toBeDefined();
+            await new Promise((resolve) => call.app.close(resolve));
+            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
+
+            expect(promptOptions.signal.aborted).toBe(true);
+            expect(eventSignal.aborted).toBe(true);
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
+        });
+
+        test('a client disconnect during renewal aborts a late session', async () => {
+            warp.warpEnabled.mockReturnValue(true);
+            warp.switchToWarp.mockResolvedValue({ changed: true, oldIp: '1.1.1.1', newIp: '2.2.2.2' });
+            let eventSignal;
+            let finishRenewal;
+            client.session.create
+                .mockImplementationOnce(async () => ({ data: { id: SID } }))
+                .mockImplementationOnce(() => new Promise((resolve) => { finishRenewal = resolve; }));
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce((options) => {
+                eventSignal = options.signal;
+                return subscription([retryStatus('Rate Limited', Date.now() + 30_000)])();
+            });
+            const call = post(path, body);
+            const pending = call.then(
+                (res) => ({ res }),
+                (error) => ({ error })
+            );
+            for (let i = 0; i < 20 && client.session.create.mock.calls.length < 2; i++) await sleep(5);
+            expect(client.session.create.mock.calls.length).toEqual(2);
+            const renewalOptions = client.session.create.mock.calls[1][0];
+
+            call.abort();
+            const { error } = await pending;
+            expect(error).toBeDefined();
+            await new Promise((resolve) => call.app.close(resolve));
+            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
+
+            expect(renewalOptions.signal.aborted).toBe(true);
+            expect(eventSignal.aborted).toBe(true);
+            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+            finishRenewal({ data: { id: 'renewed-session-id' } });
+            await sleep(20);
+            expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: 'renewed-session-id' } }));
         });
 
         test('server heartbeats and other sessions do not hold a prompt open by default', async () => {
@@ -877,6 +1014,72 @@ describe('Upstream failures (rate limits)', () => {
 
             expect((await limited).statusCode).toEqual(429);
             expect((await next).statusCode).toEqual(200);
+        });
+
+        test('cancels the WARP initiator without releasing prompts before the real switch ends', async () => {
+            let done;
+            let eventSignal;
+            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
+            client.session.prompt.mockImplementationOnce(never);
+            client.event.subscribe.mockImplementationOnce((options) => {
+                eventSignal = options.signal;
+                return subscription([retryStatus('Rate Limited', Date.now() + 30_000)])();
+            });
+            const call = chat();
+            const pending = call.then(
+                (res) => ({ res }),
+                (error) => ({ error })
+            );
+            for (let i = 0; i < 20 && warp.switchToWarp.mock.calls.length === 0; i++) await sleep(5);
+            expect(warp.switchToWarp).toHaveBeenCalledTimes(1);
+            const promptOptions = client.session.prompt.mock.calls.at(-1)[0];
+
+            call.abort();
+            const { error } = await pending;
+            expect(error).toBeDefined();
+            await new Promise((resolve) => call.app.close(resolve));
+            for (let i = 0; i < 20 && !eventSignal.aborted; i++) await sleep(5);
+
+            expect(promptOptions.signal.aborted).toBe(true);
+            expect(eventSignal.aborted).toBe(true);
+            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+
+            const second = chat().then((res) => res);
+            for (let i = 0; i < 20 && client.event.subscribe.mock.calls.length < 2; i++) await sleep(5);
+            expect(client.session.prompt).toHaveBeenCalledTimes(1);
+            done({ changed: false, reason: 'mock' });
+
+            expect((await second).statusCode).toEqual(200);
+            expect(client.session.prompt).toHaveBeenCalledTimes(2);
+        });
+
+        test('cancels a prompt waiting for WARP when its client disconnects', async () => {
+            let done;
+            warp.switchToWarp.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
+            client.event.subscribe.mockImplementationOnce(subscription([retryStatus('Rate Limited', Date.now() + 30_000)]));
+            client.session.prompt.mockImplementationOnce(() => new Promise(() => {}));
+            const limited = chat().then((res) => res);
+            await sleep(30);
+
+            const second = chat();
+            const abandoned = second.then(
+                (res) => ({ res }),
+                (error) => ({ error })
+            );
+            for (let i = 0; i < 20 && client.event.subscribe.mock.calls.length < 2; i++) await sleep(5);
+            expect(client.event.subscribe.mock.calls.length).toBeGreaterThanOrEqual(2);
+            const promptCalls = client.session.prompt.mock.calls.length;
+            second.abort();
+            const { error } = await abandoned;
+            expect(error).toBeDefined();
+            await new Promise((resolve) => second.app.close(resolve));
+            expect(client.session.prompt.mock.calls.length).toEqual(promptCalls);
+            for (let i = 0; i < 20 && client.session.abort.mock.calls.length < 2; i++) await sleep(5);
+            expect(client.session.abort).toHaveBeenCalledTimes(2);
+
+            done({ changed: false, reason: 'mock' });
+            expect((await limited).statusCode).toEqual(429);
+            expect(client.session.prompt.mock.calls.length).toEqual(promptCalls);
         });
 
         test('does not switch once output has reached the client', async () => {

@@ -21,6 +21,7 @@ const FETCH_TIMEOUT_MS = 300_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const FETCH_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 const promptDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+const CLIENT_DISCONNECTED = Symbol('client_disconnected');
 
 // Streaming responses start sending keepalives after this long. From then on the
 // HTTP status is already out, so a later failure can only be sent as an SSE event.
@@ -55,6 +56,15 @@ export class UpstreamError extends Error {
  */
 function upstreamTimeout(message) {
     return new UpstreamError({ status: 504, kind: 'timeout', message });
+}
+
+/**
+ * Builds the internal error used to unwind an abandoned non-streaming request.
+ *
+ * @returns {UpstreamError} Client disconnect failure
+ */
+function clientDisconnectError() {
+    return new UpstreamError({ status: 499, kind: 'client_disconnect', message: 'Client disconnected' });
 }
 
 /**
@@ -180,36 +190,100 @@ let recovering = 0;
 let switching = null;
 
 /**
+ * Aborts an OpenCode session without letting a failed abort delay error handling.
+ *
+ * @param {object} client OpenCode SDK client
+ * @param {string} sessionId Session to abort
+ * @returns {Promise<void>} Resolves after the bounded abort attempt
+ */
+export function abortSession(client, sessionId) {
+    return client.session
+        .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
+        .then((result) => {
+            if (result?.error) console.warn('Failed to abort session:', JSON.stringify(result.error));
+        })
+        .catch((err) => console.warn('Failed to abort session:', err.message));
+}
+
+/**
+ * Creates a session with cancellation. If a late response still yields a session after
+ * the client disconnects, that session is aborted before the error is propagated.
+ *
+ * @param {object} client OpenCode SDK client
+ * @param {AbortSignal} [signal] Client disconnect signal
+ * @returns {Promise<string>} New session ID
+ */
+export async function createSession(client, signal) {
+    const completion = client.session.create({ signal }).then((result) => {
+        const sessionId = result.data?.id;
+        if (!sessionId) throw new Error('Failed to create session');
+        return sessionId;
+    });
+    if (!signal) return completion;
+
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(CLIENT_DISCONNECTED);
+        if (signal.aborted) onDisconnect();
+        else signal.addEventListener('abort', onDisconnect, { once: true });
+    });
+    try {
+        const result = await Promise.race([completion, disconnected]);
+        if (result === CLIENT_DISCONNECTED) {
+            completion.then((sessionId) => abortSession(client, sessionId)).catch(() => {});
+            throw clientDisconnectError();
+        }
+        if (signal.aborted) {
+            await abortSession(client, result);
+            throw clientDisconnectError();
+        }
+        return result;
+    } finally {
+        signal.removeEventListener('abort', onDisconnect);
+    }
+}
+
+/**
  * Handles a detected failure: either switches egress to WARP and returns (the caller
  * re-sends the prompt) or throws an UpstreamError.
  *
  * `fromEvent` means OpenCode reported it on the event stream and may still be retrying,
- * so the session is aborted. Local timeouts also leave a session running and are aborted.
- * The abort is only awaited before a switch, so it cannot delay an error response.
+ * so the session is aborted. Local timeouts and client disconnects also leave a session
+ * running and are aborted. The abort is only awaited before a switch, so it cannot delay
+ * an error response.
  */
-export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true } = {}) {
+export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true, signal, disconnected } = {}) {
+    if (signal?.aborted) {
+        abortSession(client, sessionId);
+        throw clientDisconnectError();
+    }
     const retry = failure.kind === 'rate_limit' && warpEnabled() && !state.switched && canRetry();
-    const warn = (reason) => console.warn('Failed to abort session:', reason);
-    const abort = () => client.session
-        .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
-        .then((result) => { if (result?.error) warn(JSON.stringify(result.error)); })
-        .catch((err) => warn(err.message));
 
     if (!retry) {
-        if (fromEvent || failure.kind === 'timeout') abort();
+        if (fromEvent || failure.kind === 'timeout' || failure.kind === 'client_disconnect') abortSession(client, sessionId);
         throw new UpstreamError(failure);
     }
 
     state.switched = true;
     recovering += 1;
     try {
-        await abort();
+        const aborted = await (disconnected
+            ? Promise.race([abortSession(client, sessionId), disconnected])
+            : abortSession(client, sessionId));
+        if (aborted === CLIENT_DISCONNECTED || signal?.aborted) throw clientDisconnectError();
         if (activePrompts > recovering) {
             console.warn('Rate limited; not switching to WARP while other requests are in flight');
         } else {
-            switching = switchToWarp();
-            const result = await switching.finally(() => { switching = null; });
-            // The client may have disconnected during the switch.
+            const currentSwitch = switchToWarp();
+            switching = currentSwitch;
+            const clearSwitch = () => {
+                if (switching === currentSwitch) switching = null;
+            };
+            currentSwitch.then(clearSwitch, clearSwitch);
+            const result = await (disconnected
+                ? Promise.race([currentSwitch, disconnected])
+                : currentSwitch);
+            if (result === CLIENT_DISCONNECTED || signal?.aborted) throw clientDisconnectError();
             if (result.changed && canRetry()) {
                 console.log('Rate limited; retrying through WARP');
                 return;
@@ -242,12 +316,21 @@ export function sendUpstreamError(res, error, { sse } = {}) {
 /**
  * Subscribes to OpenCode events and resolves once the server has answered with its
  * first event (`server.connected`), so nothing published afterwards is missed.
- * `close()` drops the connection and releases any pending read.
+ * `close()` drops the connection and releases any pending read. An optional external
+ * signal also releases the subscription wait.
  */
-export async function openEventStream(client) {
+export async function openEventStream(client, signal) {
     const controller = new AbortController();
     const close = () => controller.abort();
     let timer;
+    let resolveAbort;
+    const aborted = new Promise((resolve) => { resolveAbort = resolve; });
+    const onAbort = () => {
+        controller.abort();
+        resolveAbort({ done: true });
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
         // The SDK connects lazily: nothing is sent until the first read.
@@ -256,7 +339,7 @@ export async function openEventStream(client) {
         const timeout = new Promise((resolve) => {
             timer = setTimeout(resolve, SUBSCRIBE_TIMEOUT_MS, { done: true });
         });
-        const first = await Promise.race([iterator.next(), timeout]);
+        const first = await Promise.race([iterator.next(), timeout, aborted]);
         if (first.done) {
             throw new UpstreamError({ status: 502, kind: 'upstream', message: 'OpenCode event stream is unavailable' });
         }
@@ -266,6 +349,7 @@ export async function openEventStream(client) {
         throw err;
     } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
     }
 }
 
@@ -393,9 +477,23 @@ function createIdleWatchdog(eventsOpen) {
  * `session.id` may change when `renew()` runs before a retry.
  * `fire(signal)` sends the prompt for `session.id` and returns the SDK promise.
  */
-export async function promptWithWatch(client, session, { fire, renew, canRetry }) {
+export async function promptWithWatch(client, session, { fire, renew, canRetry, signal }) {
     const state = createFailureState();
-    const events = await openEventStream(client);
+    let events;
+    try {
+        events = await openEventStream(client, signal);
+    } catch (err) {
+        if (signal?.aborted) {
+            await recoverOrThrow(client, session.id, clientDisconnectError(), state, { canRetry, fromEvent: false });
+        }
+        throw err;
+    }
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(CLIENT_DISCONNECTED);
+        if (signal?.aborted) onDisconnect();
+        else signal?.addEventListener('abort', onDisconnect, { once: true });
+    });
 
     // One reader at a time, so a leftover read never swallows events from a retry.
     let pending = null;
@@ -421,20 +519,26 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
     activePrompts += 1;
     try {
         for (;;) {
-            if (switching) await switching;
+            const route = switching ? await Promise.race([switching, disconnected]) : null;
+            if (route === CLIENT_DISCONNECTED || signal?.aborted) {
+                await recoverOrThrow(client, session.id, clientDisconnectError(), state, { canRetry, fromEvent: false, signal, disconnected });
+            }
             try {
                 idle = createIdleWatchdog(eventsOpen);
                 const prompt = sendPrompt(() => fire(idle.signal));
-                return await Promise.race([prompt, watch(), idle.expired]).finally(idle.stop);
+                const result = await Promise.race([prompt, watch(), idle.expired, disconnected]).finally(idle.stop);
+                if (result === CLIENT_DISCONNECTED) throw clientDisconnectError();
+                return result;
             } catch (err) {
                 idle.cancel();
                 if (!(err instanceof UpstreamError)) throw err;
-                await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent) });
+                await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent), signal, disconnected });
                 await renew();
             }
         }
     } finally {
         idle?.stop();
+        signal?.removeEventListener('abort', onDisconnect);
         activePrompts -= 1;
         events.close();
     }

@@ -122,7 +122,7 @@ By default, non-streaming requests also fail after `60000` ms without session pr
 docker run -e UPSTREAM_IDLE_TIMEOUT_MS=120000 ...
 ```
 
-Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, non-streaming prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies.
+Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, non-streaming prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies. If the HTTP client disconnects before a non-streaming response completes, the proxy cancels the prompt fetch and aborts the OpenCode session.
 
 ## 🧪 Automated Tests
 
