@@ -927,7 +927,6 @@ app.post('/v1/responses', async (req, res) => {
                                 delta: '<think>\n'
                             });
                             outputText += '<think>\n';
-                            outputText += '<think>\n';
                             insideReasoning = true;
                         }
                         sendResponseSseEvent(res, {

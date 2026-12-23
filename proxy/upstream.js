@@ -353,7 +353,7 @@ function configuredIdleTimeout() {
 /**
  * Creates an inactivity watchdog that cancels prompt HTTP and event subscription on expiry.
  *
- * @returns {{ expired: Promise<never>, signal: AbortSignal, touch: () => void, stop: () => void, cancel: () => void }} Watchdog controls
+ * @returns {{ expired: Promise<never>, signal: AbortSignal, start: () => void, touch: () => void, stop: () => void, cancel: () => void }} Watchdog controls
  */
 function createIdleWatchdog() {
     const ms = configuredIdleTimeout();
@@ -362,14 +362,17 @@ function createIdleWatchdog() {
     let stopped = false;
     let rejectExpired;
     const expired = new Promise((_, reject) => { rejectExpired = reject; });
+    expired.catch(() => {});
     const expire = () => {
         rejectExpired(upstreamTimeout(`Upstream timed out: no progress for ${ms} ms`));
         controller.abort();
     };
-    if (ms > 0) timer = setTimeout(expire, ms);
     return {
         expired,
         signal: controller.signal,
+        start: () => {
+            if (!stopped && ms > 0) timer = setTimeout(expire, ms);
+        },
         touch: () => {
             if (!stopped) timer?.refresh();
         },
@@ -400,6 +403,7 @@ async function* readAttempt(client, turn, idle, disconnected) {
         throw error;
     }
     turn.close = events.close;
+    idle.start();
     const state = createFailureState();
     try {
         if (turn.closed()) return;
@@ -446,6 +450,10 @@ export async function* streamPrompt(client, turn, reset) {
             idle = createIdleWatchdog();
             try {
                 yield* readAttempt(client, turn, idle, disconnected);
+                if (!turn.closed()) {
+                    recoveryStarted = true;
+                    interruptSession(client, turn.id);
+                }
                 completed = !turn.closed();
                 if (completed) idle.stop();
                 return;
@@ -461,7 +469,11 @@ export async function* streamPrompt(client, turn, reset) {
                     await interruptSession(client, turn.id);
                     throw error;
                 }
-                if (!(error instanceof UpstreamError)) throw error;
+                if (!(error instanceof UpstreamError)) {
+                    recoveryStarted = true;
+                    interruptSession(client, turn.id);
+                    throw error;
+                }
                 if (error.kind !== 'rate_limit' || attempt || !warpEnabled() || !turn.canRetry() || turn.closed()) throw error;
 
                 recoveryStarted = true;

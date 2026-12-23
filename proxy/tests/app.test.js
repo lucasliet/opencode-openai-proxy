@@ -368,6 +368,14 @@ describe('Proxy OpenAI API', () => {
         expect(before).toBeGreaterThanOrEqual(0);
         expect(tool).toBeGreaterThan(before);
         expect(after).toBeGreaterThan(tool);
+        const deltas = res.text.split('\n')
+            .filter((line) => line.includes('"type":"response.output_text.delta"'))
+            .map((line) => JSON.parse(line.slice('data: '.length)).delta)
+            .join('');
+        expect(finalText).toBe(deltas);
+        const itemDoneLine = res.text.split('\n').find((line) => line.includes('"type":"response.output_item.done"'));
+        const itemDone = JSON.parse(itemDoneLine.slice('data: '.length));
+        expect(itemDone.item.content[0].text).toBe(deltas);
     });
 
     test('POST /v1/chat/completions should support multimodal content (images) via v2 files', async () => {
@@ -969,6 +977,24 @@ describe('Upstream failures (rate limits and v2 events)', () => {
             expect(res.body.error.message).toEqual('Invalid prompt');
         });
 
+        test('a short idle setting does not reject before the subscription timeout', async () => {
+            // Given
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '500';
+            const realSetTimeout = global.setTimeout;
+            jest.spyOn(global, 'setTimeout').mockImplementation((fn, ms, ...args) =>
+                realSetTimeout(fn, ms === 500 ? 20 : (ms === 10_000 ? 40 : ms), ...args));
+            client.event.subscribe.mockImplementationOnce(() => ({
+                [Symbol.asyncIterator]: () => ({ next: () => never() })
+            }));
+
+            // When
+            const res = await post(path, body);
+
+            // Then
+            expect(res.statusCode).toEqual(502);
+            expect(res.body.error.message).toEqual('OpenCode event stream is unavailable');
+        });
+
         test.each([true, false])('a premature event stream close before completion returns 502 (stream: %s)', async (stream) => {
             // Given
             client.event.subscribe.mockImplementationOnce(subscription([]));
@@ -979,6 +1005,10 @@ describe('Upstream failures (rate limits and v2 events)', () => {
             // Then
             expect(res.statusCode).toEqual(502);
             expect(res.body.error.message).toContain('closed before completion');
+            expect(client.session.interrupt).toHaveBeenCalledWith(
+                { sessionID: SID },
+                { signal: expect.any(AbortSignal) }
+            );
         });
 
         test.each([true, false])('an idle v2 event stream times out and interrupts the session (stream: %s)', async (stream) => {

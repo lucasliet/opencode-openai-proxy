@@ -52,7 +52,7 @@ else
 fi
 
 # Extract big-pickle model dynamically if available, or fallback to the first one
-TEST_MODEL="opencode/big-pickle"
+TEST_MODEL="${TEST_MODEL:-opencode/big-pickle}"
 echo "Using model for tests: $TEST_MODEL"
 
 # 5. Test Completion
