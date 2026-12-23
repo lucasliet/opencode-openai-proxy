@@ -116,13 +116,13 @@ Streaming requests can get a real error status only until the stream starts: at 
 
 If OpenCode does not finish a prompt before Node's HTTP client times out (300 seconds), the proxy returns a `504` and aborts the OpenCode session instead of returning a generic `500` and leaving the session running. If a streaming response has already started, the timeout is sent as a final SSE error event.
 
-Set `UPSTREAM_IDLE_TIMEOUT_MS` to fail non-streaming requests earlier when the session stops making progress:
+By default, non-streaming requests also fail after `60000` ms without session progress. Set `UPSTREAM_IDLE_TIMEOUT_MS` to change this limit, or to `0` to disable it:
 
 ```bash
 docker run -e UPSTREAM_IDLE_TIMEOUT_MS=60000 ...
 ```
 
-Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. Unset, invalid, or non-positive values disable the idle deadline, and larger values are capped at `300000` ms to match the HTTP client timeout. If the event stream ends normally, the idle deadline is disabled and the request waits for the prompt result, still subject to the HTTP client timeout.
+Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. Zero, negative, or invalid values disable the idle deadline, and larger values are capped at `300000` ms to match the HTTP client timeout. If the event stream ends normally, the idle deadline is disabled and the request waits for the prompt result, still subject to the HTTP client timeout.
 
 ## 🧪 Automated Tests
 

@@ -613,9 +613,9 @@ describe('Upstream failures (rate limits)', () => {
             expect(client.session.abort).not.toHaveBeenCalled();
         });
 
-        test('server heartbeats and other sessions do not hold a prompt open', async () => {
-            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '10000';
-            shorten('setTimeout', 10_000, 20);
+        test('server heartbeats and other sessions do not hold a prompt open by default', async () => {
+            delete process.env.UPSTREAM_IDLE_TIMEOUT_MS;
+            shorten('setTimeout', 60_000, 20);
             client.session.prompt.mockImplementationOnce(async () => {
                 await sleep(50);
                 return { data: { parts: [{ type: 'text', text: 'Should not win the race' }] } };
@@ -632,7 +632,7 @@ describe('Upstream failures (rate limits)', () => {
             const res = await post(path, body);
 
             expect(res.statusCode).toEqual(504);
-            expect(res.body.error.message).toEqual('Upstream timed out: no progress for 10000 ms');
+            expect(res.body.error.message).toEqual('Upstream timed out: no progress for 60000 ms');
             expect(client.session.abort).toHaveBeenCalledWith(expect.objectContaining({ path: { id: SID } }));
         });
 
@@ -668,6 +668,21 @@ describe('Upstream failures (rate limits)', () => {
                 return { data: { parts: [{ type: 'text', text: 'Finished after EOF' }] } };
             });
             client.event.subscribe.mockImplementationOnce(subscription([]));
+
+            const res = await post(path, body);
+
+            expect(res.statusCode).toEqual(200);
+            expect(client.session.abort).not.toHaveBeenCalled();
+        });
+
+        test('a zero idle timeout disables the watchdog', async () => {
+            process.env.UPSTREAM_IDLE_TIMEOUT_MS = '0';
+            shorten('setTimeout', 60_000, 20);
+            client.session.prompt.mockImplementationOnce(async () => {
+                await sleep(40);
+                return { data: { parts: [{ type: 'text', text: 'Finished without a deadline' }] } };
+            });
+            client.event.subscribe.mockImplementationOnce(subscription([], async function* () { await never(); }));
 
             const res = await post(path, body);
 

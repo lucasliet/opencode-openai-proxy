@@ -17,6 +17,7 @@ const ABORT_TIMEOUT_MS = 5_000;
 
 // Node's fetch gives up after 300s (issue #11), so an idle deadline cannot outlive it.
 const FETCH_TIMEOUT_MS = 300_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const FETCH_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 
 // Streaming responses start sending keepalives after this long. From then on the
@@ -295,13 +296,13 @@ export async function* streamPrompt(client, iterator, session, { fire, renew, ca
 
 /**
  * Creates a per-attempt deadline refreshed by events from the same session.
- * Unset, invalid, and non-positive UPSTREAM_IDLE_TIMEOUT_MS values disable it.
+ * Defaults to 60s; zero, negative, and invalid values disable it.
  *
  * @param {boolean} eventsOpen Whether the event stream can still report progress
  * @returns {{ expired: Promise<never>, touch: () => void, stop: () => void }} Watchdog controls
  */
 function createIdleWatchdog(eventsOpen) {
-    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS);
+    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS ?? DEFAULT_IDLE_TIMEOUT_MS);
     const ms = Number.isFinite(requested) && requested > 0
         ? Math.min(requested, FETCH_TIMEOUT_MS)
         : 0;
