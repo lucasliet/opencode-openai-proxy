@@ -7,10 +7,12 @@ import { createOpencodeClient } from '@opencode-ai/sdk';
 import {
     UpstreamError,
     KEEPALIVE_MS,
+    createSession,
     openEventStream,
     promptWithWatch,
     sendUpstreamError,
-    streamPrompt
+    streamPrompt,
+    watchedPromptFetchOptions
 } from './upstream.js';
 
 const app = express();
@@ -68,6 +70,25 @@ function getClient() {
     }
 
     return createOpencodeClient({ baseUrl, headers });
+}
+
+/**
+ * Watches for premature HTTP client disconnects during a non-streaming prompt.
+ *
+ * @param {import('express').Response} res Express response
+ * @returns {{ signal: AbortSignal, stop: () => void }} Disconnect signal and listener cleanup
+ */
+function watchClientDisconnect(res) {
+    const controller = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) controller.abort();
+    };
+    if (res.destroyed) controller.abort();
+    else res.once('close', onClose);
+    return {
+        signal: controller.signal,
+        stop: () => res.off('close', onClose)
+    };
 }
 
 function parseModel(model) {
@@ -319,6 +340,7 @@ app.get('/v1/models', async (req, res) => {
 
 // Endpoint: POST /v1/chat/completions
 app.post('/v1/chat/completions', async (req, res) => {
+    const disconnect = watchClientDisconnect(res);
     try {
         const {
             messages,
@@ -361,12 +383,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
 
         // 2. Create session
-         const sessionRes = await client.session.create();
-         let sessionId = sessionRes.data?.id;
-
-         if (!sessionId) {
-             throw new Error('Failed to create session');
-         }
+         let sessionId = await createSession(client, disconnect.signal);
 
          const promptBody = {
              model: { providerID: providerId, modelID: modelId },
@@ -374,13 +391,16 @@ app.post('/v1/chat/completions', async (req, res) => {
              system: systemPrompt.trim(),
              parts: allParts
          };
-         const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+         const firePrompt = (watched = false, signal) => client.session.prompt({
+             path: { id: sessionId },
+             body: promptBody,
+             ...(watched ? watchedPromptFetchOptions() : {}),
+             ...(signal ? { signal } : {})
+         });
          // A retry after switching to WARP starts a fresh session so the failed prompt is not duplicated.
          const session = { get id() { return sessionId; } };
          const renewSession = async () => {
-             const fresh = await client.session.create();
-             if (!fresh.data?.id) throw new Error('Failed to create session');
-             sessionId = fresh.data.id;
+             sessionId = await createSession(client, disconnect.signal);
          };
 
          if (stream) {
@@ -578,9 +598,10 @@ app.post('/v1/chat/completions', async (req, res) => {
          } else {
              // 3. Non-streaming: await complete response (fails fast on rate limits instead of hanging)
              const responseRes = await promptWithWatch(client, session, {
-                 fire: firePrompt,
+                 fire: (signal) => firePrompt(true, signal),
                  renew: renewSession,
-                 canRetry: () => !res.destroyed
+                 canRetry: () => !res.destroyed,
+                 signal: disconnect.signal
              });
 
              // Format content
@@ -659,10 +680,13 @@ app.post('/v1/chat/completions', async (req, res) => {
                 details: errorMessage
             } 
         });
+    } finally {
+        disconnect.stop();
     }
 });
 
 app.post('/v1/responses', async (req, res) => {
+    const disconnect = watchClientDisconnect(res);
     try {
         const {
             input,
@@ -724,11 +748,7 @@ app.post('/v1/responses', async (req, res) => {
 
         let sessionId = previousState?.sessionId;
         if (!sessionId) {
-            const sessionRes = await client.session.create();
-            sessionId = sessionRes.data?.id;
-            if (!sessionId) {
-                throw new Error('Failed to create session');
-            }
+            sessionId = await createSession(client, disconnect.signal);
         }
 
         const messages = normalizeResponsesInputToMessages({ input, instructions });
@@ -753,14 +773,17 @@ app.post('/v1/responses', async (req, res) => {
             system: systemPrompt,
             parts: allParts
         };
-        const firePrompt = () => client.session.prompt({ path: { id: sessionId }, body: promptBody });
+        const firePrompt = (watched = false, signal) => client.session.prompt({
+            path: { id: sessionId },
+            body: promptBody,
+            ...(watched ? watchedPromptFetchOptions() : {}),
+            ...(signal ? { signal } : {})
+        });
         // After switching to WARP, a fresh session avoids duplicating the failed prompt.
         // A previous_response_id session holds context, so those requests are never retried.
         const session = { get id() { return sessionId; } };
         const renewSession = async () => {
-            const fresh = await client.session.create();
-            if (!fresh.data?.id) throw new Error('Failed to create session');
-            sessionId = fresh.data.id;
+            sessionId = await createSession(client, disconnect.signal);
         };
 
         if (stream) {
@@ -979,9 +1002,10 @@ app.post('/v1/responses', async (req, res) => {
         }
 
         const responseRes = await promptWithWatch(client, session, {
-            fire: firePrompt,
+            fire: (signal) => firePrompt(true, signal),
             renew: renewSession,
-            canRetry: () => !previousState && !res.destroyed
+            canRetry: () => !previousState && !res.destroyed,
+            signal: disconnect.signal
         });
 
         const parts = responseRes.data?.parts || [];
@@ -1039,6 +1063,8 @@ app.post('/v1/responses', async (req, res) => {
                 details: errorMessage
             }
         });
+    } finally {
+        disconnect.stop();
     }
 });
 

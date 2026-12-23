@@ -2,6 +2,7 @@
 // into real HTTP errors, instead of letting a request hang while OpenCode
 // retries a rate limit in the background.
 
+import { Agent, fetch as undiciFetch } from 'undici';
 import { warpEnabled, switchToWarp } from './warp-client.js';
 
 const RATE_LIMIT_RE = /rate.?limit|too.?many.?requests|\b429\b|quota|usage (limit|exceeded)|free usage|exhaust/i;
@@ -14,6 +15,13 @@ const MAX_OTHER_RETRIES = Number(process.env.UPSTREAM_MAX_RETRIES ?? 3);
 // Longest wait for OpenCode to acknowledge the event stream, and to accept an abort.
 const SUBSCRIBE_TIMEOUT_MS = 10_000;
 const ABORT_TIMEOUT_MS = 5_000;
+
+// The default client times out after 300s; this is also the fallback after event EOF.
+const FETCH_TIMEOUT_MS = 300_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const FETCH_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+const promptDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+const CLIENT_DISCONNECTED = Symbol('client_disconnected');
 
 // Streaming responses start sending keepalives after this long. From then on the
 // HTTP status is already out, so a later failure can only be sent as an SSE event.
@@ -38,6 +46,78 @@ export class UpstreamError extends Error {
             }
         };
     }
+}
+
+/**
+ * Builds the gateway timeout returned when OpenCode does not answer in time.
+ *
+ * @param {string} message Human-readable timeout reason
+ * @returns {UpstreamError} Timeout failure to send to the client
+ */
+function upstreamTimeout(message) {
+    return new UpstreamError({ status: 504, kind: 'timeout', message });
+}
+
+/**
+ * Builds the internal error used to unwind an abandoned non-streaming request.
+ *
+ * @returns {UpstreamError} Client disconnect failure
+ */
+function clientDisconnectError() {
+    return new UpstreamError({ status: 499, kind: 'client_disconnect', message: 'Client disconnected' });
+}
+
+/**
+ * Returns the session associated with an OpenCode event, if any.
+ * Session lifecycle events use info.id; heartbeats have no match.
+ *
+ * @param {object | undefined} event OpenCode event
+ * @returns {string | undefined} Session ID carried by the event
+ */
+function eventSessionId(event) {
+    const props = event?.properties;
+    if (event?.type?.startsWith('session.') && props?.info?.id) return props.info.id;
+    return props?.sessionID ?? props?.part?.sessionID ?? props?.info?.sessionID;
+}
+
+/**
+ * Reads the configured inactivity deadline used by non-streaming prompts.
+ *
+ * @returns {number} Deadline in milliseconds, or zero when disabled
+ */
+function configuredIdleTimeout() {
+    const requested = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS ?? DEFAULT_IDLE_TIMEOUT_MS);
+    return Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, FETCH_TIMEOUT_MS)
+        : 0;
+}
+
+/**
+ * Sends an SDK prompt request without the default absolute headers/body timeout.
+ * The global Request and npm undici Request classes differ, so the body stream is forwarded.
+ *
+ * @param {Request} request Request created by the OpenCode SDK
+ * @returns {Promise<Response>} OpenCode HTTP response
+ */
+function fetchPromptWithoutTimeout(request) {
+    return undiciFetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+        signal: request.signal,
+        dispatcher: promptDispatcher,
+        duplex: 'half'
+    });
+}
+
+/**
+ * Returns SDK options for a prompt bounded by session inactivity instead of total time.
+ * With the watchdog disabled, no override is applied and the default 300s timeout remains.
+ *
+ * @returns {{ fetch?: (request: Request) => Promise<Response> }} SDK request options
+ */
+export function watchedPromptFetchOptions() {
+    return configuredIdleTimeout() > 0 ? { fetch: fetchPromptWithoutTimeout } : {};
 }
 
 /** Per-request state: how many retries OpenCode reported and whether it already switched to WARP. */
@@ -110,36 +190,100 @@ let recovering = 0;
 let switching = null;
 
 /**
+ * Aborts an OpenCode session without letting a failed abort delay error handling.
+ *
+ * @param {object} client OpenCode SDK client
+ * @param {string} sessionId Session to abort
+ * @returns {Promise<void>} Resolves after the bounded abort attempt
+ */
+export function abortSession(client, sessionId) {
+    return client.session
+        .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
+        .then((result) => {
+            if (result?.error) console.warn('Failed to abort session:', JSON.stringify(result.error));
+        })
+        .catch((err) => console.warn('Failed to abort session:', err.message));
+}
+
+/**
+ * Creates a session with cancellation. If a late response still yields a session after
+ * the client disconnects, that session is aborted before the error is propagated.
+ *
+ * @param {object} client OpenCode SDK client
+ * @param {AbortSignal} [signal] Client disconnect signal
+ * @returns {Promise<string>} New session ID
+ */
+export async function createSession(client, signal) {
+    const completion = client.session.create({ signal }).then((result) => {
+        const sessionId = result.data?.id;
+        if (!sessionId) throw new Error('Failed to create session');
+        return sessionId;
+    });
+    if (!signal) return completion;
+
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(CLIENT_DISCONNECTED);
+        if (signal.aborted) onDisconnect();
+        else signal.addEventListener('abort', onDisconnect, { once: true });
+    });
+    try {
+        const result = await Promise.race([completion, disconnected]);
+        if (result === CLIENT_DISCONNECTED) {
+            completion.then((sessionId) => abortSession(client, sessionId)).catch(() => {});
+            throw clientDisconnectError();
+        }
+        if (signal.aborted) {
+            await abortSession(client, result);
+            throw clientDisconnectError();
+        }
+        return result;
+    } finally {
+        signal.removeEventListener('abort', onDisconnect);
+    }
+}
+
+/**
  * Handles a detected failure: either switches egress to WARP and returns (the caller
  * re-sends the prompt) or throws an UpstreamError.
  *
  * `fromEvent` means OpenCode reported it on the event stream and may still be retrying,
- * so the session is aborted. The abort is only awaited before a switch, so it cannot
- * delay an error response.
+ * so the session is aborted. Local timeouts and client disconnects also leave a session
+ * running and are aborted. The abort is only awaited before a switch, so it cannot delay
+ * an error response.
  */
-export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true } = {}) {
+export async function recoverOrThrow(client, sessionId, failure, state, { canRetry = () => true, fromEvent = true, signal, disconnected } = {}) {
+    if (signal?.aborted) {
+        abortSession(client, sessionId);
+        throw clientDisconnectError();
+    }
     const retry = failure.kind === 'rate_limit' && warpEnabled() && !state.switched && canRetry();
-    const warn = (reason) => console.warn('Failed to abort session:', reason);
-    const abort = () => client.session
-        .abort({ path: { id: sessionId }, signal: AbortSignal.timeout(ABORT_TIMEOUT_MS) })
-        .then((result) => { if (result?.error) warn(JSON.stringify(result.error)); })
-        .catch((err) => warn(err.message));
 
     if (!retry) {
-        if (fromEvent) abort();
+        if (fromEvent || failure.kind === 'timeout' || failure.kind === 'client_disconnect') abortSession(client, sessionId);
         throw new UpstreamError(failure);
     }
 
     state.switched = true;
     recovering += 1;
     try {
-        await abort();
+        const aborted = await (disconnected
+            ? Promise.race([abortSession(client, sessionId), disconnected])
+            : abortSession(client, sessionId));
+        if (aborted === CLIENT_DISCONNECTED || signal?.aborted) throw clientDisconnectError();
         if (activePrompts > recovering) {
             console.warn('Rate limited; not switching to WARP while other requests are in flight');
         } else {
-            switching = switchToWarp();
-            const result = await switching.finally(() => { switching = null; });
-            // The client may have disconnected during the switch.
+            const currentSwitch = switchToWarp();
+            switching = currentSwitch;
+            const clearSwitch = () => {
+                if (switching === currentSwitch) switching = null;
+            };
+            currentSwitch.then(clearSwitch, clearSwitch);
+            const result = await (disconnected
+                ? Promise.race([currentSwitch, disconnected])
+                : currentSwitch);
+            if (result === CLIENT_DISCONNECTED || signal?.aborted) throw clientDisconnectError();
             if (result.changed && canRetry()) {
                 console.log('Rate limited; retrying through WARP');
                 return;
@@ -172,12 +316,21 @@ export function sendUpstreamError(res, error, { sse } = {}) {
 /**
  * Subscribes to OpenCode events and resolves once the server has answered with its
  * first event (`server.connected`), so nothing published afterwards is missed.
- * `close()` drops the connection and releases any pending read.
+ * `close()` drops the connection and releases any pending read. An optional external
+ * signal also releases the subscription wait.
  */
-export async function openEventStream(client) {
+export async function openEventStream(client, signal) {
     const controller = new AbortController();
     const close = () => controller.abort();
     let timer;
+    let resolveAbort;
+    const aborted = new Promise((resolve) => { resolveAbort = resolve; });
+    const onAbort = () => {
+        controller.abort();
+        resolveAbort({ done: true });
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
         // The SDK connects lazily: nothing is sent until the first read.
@@ -186,7 +339,7 @@ export async function openEventStream(client) {
         const timeout = new Promise((resolve) => {
             timer = setTimeout(resolve, SUBSCRIBE_TIMEOUT_MS, { done: true });
         });
-        const first = await Promise.race([iterator.next(), timeout]);
+        const first = await Promise.race([iterator.next(), timeout, aborted]);
         if (first.done) {
             throw new UpstreamError({ status: 502, kind: 'upstream', message: 'OpenCode event stream is unavailable' });
         }
@@ -196,12 +349,14 @@ export async function openEventStream(client) {
         throw err;
     } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
     }
 }
 
 /**
  * Sends the prompt. The SDK resolves HTTP errors instead of throwing, so both those
- * and an error on the returned message are turned into an UpstreamError.
+ * and an error on the returned message are turned into an UpstreamError. Fetch timeouts
+ * are mapped to a 504; other network errors keep their existing handling.
  */
 export function sendPrompt(fire) {
     return fire().then((result) => {
@@ -211,6 +366,11 @@ export function sendPrompt(fire) {
             : result?.data?.info?.error);
         if (failure) throw new UpstreamError(failure);
         return result;
+    }, (err) => {
+        if (FETCH_TIMEOUT_CODES.has(err?.cause?.code)) {
+            throw upstreamTimeout('Upstream timed out before the response was ready');
+        }
+        throw err;
     });
 }
 
@@ -261,23 +421,94 @@ export async function* streamPrompt(client, iterator, session, { fire, renew, ca
 }
 
 /**
+ * Creates a per-attempt deadline refreshed by events from the same session.
+ * Defaults to 60s; zero, negative, and invalid values disable it. Event EOF
+ * replaces inactivity tracking with a 300s fallback for the prompt response.
+ *
+ * @param {boolean} eventsOpen Whether the event stream can still report progress
+ * @returns {{ expired: Promise<never>, signal: AbortSignal, touch: () => void, fallback: () => void, stop: () => void, cancel: () => void }} Watchdog controls
+ */
+function createIdleWatchdog(eventsOpen) {
+    const ms = configuredIdleTimeout();
+    const controller = new AbortController();
+    let timer;
+    let stopped = false;
+    let rejectExpired;
+    const expired = new Promise((_, reject) => { rejectExpired = reject; });
+    // Reject first so the client gets the 504 rather than the fetch AbortError.
+    const expire = (message) => {
+        rejectExpired(upstreamTimeout(message));
+        controller.abort();
+    };
+    if (ms > 0) {
+        timer = setTimeout(() => {
+            expire(eventsOpen
+                ? `Upstream timed out: no progress for ${ms} ms`
+                : 'Upstream timed out after the event stream closed');
+        }, eventsOpen ? ms : FETCH_TIMEOUT_MS);
+    }
+    return {
+        expired,
+        signal: controller.signal,
+        touch: () => timer?.refresh(),
+        fallback: () => {
+            if (stopped) return;
+            clearTimeout(timer);
+            if (ms > 0) {
+                timer = setTimeout(() => expire('Upstream timed out after the event stream closed'), FETCH_TIMEOUT_MS);
+            }
+        },
+        stop: () => {
+            stopped = true;
+            clearTimeout(timer);
+        },
+        cancel: () => {
+            stopped = true;
+            clearTimeout(timer);
+            controller.abort();
+        }
+    };
+}
+
+/**
  * Non-streaming prompt that does not hang: runs the prompt while watching OpenCode
  * events, and fails or switches to WARP as soon as a provider failure shows up.
  *
  * `session.id` may change when `renew()` runs before a retry.
- * `fire()` sends the prompt for `session.id` and returns the SDK promise.
+ * `fire(signal)` sends the prompt for `session.id` and returns the SDK promise.
  */
-export async function promptWithWatch(client, session, { fire, renew, canRetry }) {
+export async function promptWithWatch(client, session, { fire, renew, canRetry, signal }) {
     const state = createFailureState();
-    const events = await openEventStream(client);
+    let events;
+    try {
+        events = await openEventStream(client, signal);
+    } catch (err) {
+        if (signal?.aborted) {
+            await recoverOrThrow(client, session.id, clientDisconnectError(), state, { canRetry, fromEvent: false });
+        }
+        throw err;
+    }
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(CLIENT_DISCONNECTED);
+        if (signal?.aborted) onDisconnect();
+        else signal?.addEventListener('abort', onDisconnect, { once: true });
+    });
 
     // One reader at a time, so a leftover read never swallows events from a retry.
     let pending = null;
+    let idle;
+    let eventsOpen = true;
     const watch = () => {
         pending ??= (async () => {
             for (;;) {
                 const { value, done } = await events.iterator.next();
-                if (done) return new Promise(() => {}); // stream ended: let the prompt decide
+                if (done) {
+                    eventsOpen = false;
+                    idle.fallback();
+                    return new Promise(() => {}); // stream ended: only the prompt or fallback can finish
+                }
+                if (eventSessionId(value) === session.id) idle.touch();
                 const failure = detectUpstreamFailure(value, session.id, state);
                 if (failure) throw Object.assign(new UpstreamError(failure), { fromEvent: true });
             }
@@ -288,16 +519,26 @@ export async function promptWithWatch(client, session, { fire, renew, canRetry }
     activePrompts += 1;
     try {
         for (;;) {
-            if (switching) await switching;
+            const route = switching ? await Promise.race([switching, disconnected]) : null;
+            if (route === CLIENT_DISCONNECTED || signal?.aborted) {
+                await recoverOrThrow(client, session.id, clientDisconnectError(), state, { canRetry, fromEvent: false, signal, disconnected });
+            }
             try {
-                return await Promise.race([sendPrompt(fire), watch()]);
+                idle = createIdleWatchdog(eventsOpen);
+                const prompt = sendPrompt(() => fire(idle.signal));
+                const result = await Promise.race([prompt, watch(), idle.expired, disconnected]).finally(idle.stop);
+                if (result === CLIENT_DISCONNECTED) throw clientDisconnectError();
+                return result;
             } catch (err) {
+                idle.cancel();
                 if (!(err instanceof UpstreamError)) throw err;
-                await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent) });
+                await recoverOrThrow(client, session.id, err, state, { canRetry, fromEvent: Boolean(err.fromEvent), signal, disconnected });
                 await renew();
             }
         }
     } finally {
+        idle?.stop();
+        signal?.removeEventListener('abort', onDisconnect);
         activePrompts -= 1;
         events.close();
     }

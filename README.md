@@ -112,6 +112,18 @@ When a provider rate-limits a request, the proxy answers with a real `429` (plus
 
 Streaming requests can get a real error status only until the stream starts: at the first model output, or at the first keepalive 15 seconds after the prompt is sent. After that the response is already a `200`, so the error is sent as a final SSE event, without a `Retry-After` header.
 
+## ⏱️ Upstream Timeouts
+
+When the default HTTP client times out after 300 seconds, the proxy returns a `504` and aborts the OpenCode session instead of returning a generic `500` and leaving the session running. If a streaming response has already started, the timeout is sent as a final SSE error event.
+
+By default, non-streaming requests also fail after `60000` ms without session progress. Set `UPSTREAM_IDLE_TIMEOUT_MS` to change this limit, or to `0` to disable it:
+
+```bash
+docker run -e UPSTREAM_IDLE_TIMEOUT_MS=120000 ...
+```
+
+Events belonging to the session reset this deadline; server heartbeats and other sessions' events do not. While the watchdog is enabled, non-streaming prompts have no absolute 300-second cap and can continue for as long as session events arrive. Zero, negative, or invalid values disable the watchdog and retain the default HTTP client timeout; larger values are capped at `300000` ms. If the event stream ends normally, no further progress can be observed and a 300-second fallback applies. If the HTTP client disconnects before a non-streaming response completes, the proxy cancels the prompt fetch and aborts the OpenCode session.
+
 ## 🧪 Automated Tests
 
 We ensure proxy stability through two test layers located in the `tests/` folder:
