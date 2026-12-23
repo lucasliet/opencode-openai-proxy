@@ -93,6 +93,26 @@ else
     EXIT_CODE=1
 fi
 
+has_visible_stream_text() {
+    printf '%s' "$1" | node --input-type=module -e '
+        let input = "";
+        for await (const chunk of process.stdin) input += chunk;
+        let text = "";
+        for (const line of input.split("\n")) {
+            if (!line.startsWith("data:") || line === "data: [DONE]") continue;
+            try {
+                const event = JSON.parse(line.slice(5).trimStart());
+                if (Array.isArray(event.choices)) {
+                    for (const choice of event.choices) text += choice.delta?.content || "";
+                }
+                if (event.type === "response.output_text.delta") text += event.delta || "";
+            } catch {}
+        }
+        text = text.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        process.exit(text.length > 0 ? 0 : 1);
+    '
+}
+
 # 6. Test Streaming Completion
 echo "6. Testing POST /v1/chat/completions (With Stream)..."
 echo "--- Stream Start ---"
@@ -108,10 +128,10 @@ STREAM_RES=$(curl -s -N -X POST http://localhost:4096/v1/chat/completions \
 echo "$STREAM_RES"
 echo "--- Stream End ---"
 
-if echo "$STREAM_RES" | grep -q "data: \[DONE\]"; then
+if echo "$STREAM_RES" | grep -q "data: \[DONE\]" && echo "$STREAM_RES" | grep -Eq '"completion_tokens":[1-9][0-9]*' && has_visible_stream_text "$STREAM_RES"; then
     echo "Success: Chat Completion Stream OK"
 else
-    echo "Error: Chat Completion Stream failed or incomplete"
+    echo "Error: Chat Completion Stream failed, incomplete, or empty"
     EXIT_CODE=1
 fi
 
@@ -153,10 +173,10 @@ STREAM_RESP_RES=$(curl -s -N -X POST http://localhost:4096/v1/responses \
 echo "$STREAM_RESP_RES"
 echo "--- Stream End (Responses) ---"
 
-if echo "$STREAM_RESP_RES" | grep -q "data: \[DONE\]"; then
+if echo "$STREAM_RESP_RES" | grep -q "data: \[DONE\]" && echo "$STREAM_RESP_RES" | grep -Eq '"output_tokens":[1-9][0-9]*' && has_visible_stream_text "$STREAM_RESP_RES"; then
     echo "Success: Responses API Stream OK"
 else
-    echo "Error: Responses API Stream failed or incomplete"
+    echo "Error: Responses API Stream failed, incomplete, or empty"
     EXIT_CODE=1
 fi
 

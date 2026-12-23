@@ -374,48 +374,103 @@ export function sendPrompt(fire) {
     });
 }
 
-/** Yields events until the stream ends, throwing as soon as the prompt fails. */
-export async function* readEvents(iterator, prompt) {
+/**
+ * Yields events until the stream ends, throwing as soon as the prompt fails.
+ * Optional watchdog controls refresh on same-session events and handle EOF/disconnects.
+ */
+export async function* readEvents(iterator, prompt, { idle, disconnected, sessionId } = {}) {
     // Settles only on failure: a successful prompt leaves the events to finish the response.
     const failed = prompt.then(() => new Promise(() => {}));
     for (;;) {
         // A read left over from a failed attempt is reused, so its event is not lost.
         iterator.pending ??= iterator.next();
-        const { value, done } = await Promise.race([iterator.pending, failed]);
+        const result = await Promise.race([
+            iterator.pending,
+            failed,
+            ...(idle ? [idle.expired] : []),
+            ...(disconnected ? [disconnected] : [])
+        ]);
         iterator.pending = null;
-        if (done) return;
+        if (result === CLIENT_DISCONNECTED) throw clientDisconnectError();
+        const { value, done } = result;
+        if (done) {
+            if (idle) {
+                idle.fallback();
+                const settled = await Promise.race([
+                    prompt,
+                    idle.expired,
+                    ...(disconnected ? [disconnected] : [])
+                ]);
+                if (settled === CLIENT_DISCONNECTED) throw clientDisconnectError();
+                yield { type: 'prompt.completed', properties: { result: settled } };
+            }
+            return;
+        }
+        if (idle && eventSessionId(value) === sessionId) idle.touch();
         yield value;
     }
 }
 
 /**
- * Streaming prompt: sends it and yields OpenCode events. On a provider failure it
- * re-sends once through WARP, unless `canRetry()` says output already reached the client.
+ * Streaming prompt with progress-based timeouts and cancellation. On a provider failure
+ * it re-sends once through WARP, unless `canRetry()` says output already reached the client.
  */
-export async function* streamPrompt(client, iterator, session, { fire, renew, canRetry }) {
+export async function* streamPrompt(client, iterator, session, { fire, renew, canRetry, signal }) {
     const state = createFailureState();
+    let onDisconnect;
+    const disconnected = new Promise((resolve) => {
+        onDisconnect = () => resolve(CLIENT_DISCONNECTED);
+        if (signal?.aborted) onDisconnect();
+        else signal?.addEventListener('abort', onDisconnect, { once: true });
+    });
+    let idle;
+    let completed = false;
+    let recoveryStarted = false;
     activePrompts += 1;
     try {
         for (;;) {
+            recoveryStarted = false;
+            const route = switching ? await Promise.race([switching, disconnected]) : null;
+            if (route === CLIENT_DISCONNECTED || signal?.aborted) {
+                recoveryStarted = true;
+                await recoverOrThrow(client, session.id, clientDisconnectError(), state, { canRetry, fromEvent: false, signal, disconnected });
+            }
             let failure = null;
             let fromEvent = true;
-            if (switching) await switching;
+            idle = createIdleWatchdog(true);
             try {
-                for await (const event of readEvents(iterator, sendPrompt(fire))) {
+                const prompt = sendPrompt(() => fire(idle.signal));
+                for await (const event of readEvents(iterator, prompt, { idle, disconnected, sessionId: session.id })) {
                     failure = detectUpstreamFailure(event, session.id, state);
-                    if (failure) break;
+                    if (failure) {
+                        idle.cancel();
+                        break;
+                    }
                     yield event;
                 }
-                if (!failure) return;
+                if (!failure) {
+                    idle.stop();
+                    completed = true;
+                    return;
+                }
             } catch (err) {
+                idle.cancel();
                 if (!(err instanceof UpstreamError)) throw err;
                 failure = err;
                 fromEvent = false;
             }
-            await recoverOrThrow(client, session.id, failure, state, { canRetry, fromEvent });
+            recoveryStarted = true;
+            await recoverOrThrow(client, session.id, failure, state, { canRetry, fromEvent, signal, disconnected });
             await renew();
         }
     } finally {
+        if (!completed) {
+            idle?.cancel();
+            if (signal?.aborted && !recoveryStarted) await abortSession(client, session.id);
+        } else {
+            idle?.stop();
+        }
+        signal?.removeEventListener('abort', onDisconnect);
         activePrompts -= 1;
     }
 }
